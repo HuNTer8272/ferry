@@ -6,6 +6,7 @@
 
 mod http;
 mod qr;
+mod startup;
 mod transfer;
 mod util;
 
@@ -34,20 +35,38 @@ const STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);
 
 const USAGE: &str = "\
 Usage: ferry [--dir <folder>] [--port <port>] [--no-qr]
+       ferry install [same options]   start ferry by itself whenever you log in
+       ferry uninstall                stop starting it at login
 
   --dir    where received files are saved   (default: ./ferry-received)
   --port   port to listen on                 (default: 8787)
   --no-qr  don't print the QR code of the link";
 
+enum Mode {
+    Run,
+    Install,
+    Uninstall,
+}
+
 struct Config {
+    mode: Mode,
     dir: PathBuf,
     port: u16,
     qr: bool,
 }
 
 fn parse_args() -> Result<Config, String> {
-    let mut cfg = Config { dir: PathBuf::from("ferry-received"), port: 8787, qr: true };
-    let mut args = std::env::args().skip(1);
+    let mut cfg = Config { mode: Mode::Run, dir: PathBuf::from("ferry-received"), port: 8787, qr: true };
+    // `peekable` lets us look at the first argument without consuming it.
+    let mut args = std::env::args().skip(1).peekable();
+    match args.peek().map(String::as_str) {
+        Some("install") => cfg.mode = Mode::Install,
+        Some("uninstall") => cfg.mode = Mode::Uninstall,
+        _ => {}
+    }
+    if !matches!(cfg.mode, Mode::Run) {
+        args.next();
+    }
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dir" | "-d" => cfg.dir = args.next().ok_or("--dir needs a value")?.into(),
@@ -71,6 +90,18 @@ fn main() {
         std::process::exit(2);
     });
 
+    if let Mode::Uninstall = cfg.mode {
+        match startup::uninstall() {
+            Ok(true) => println!("ferry will no longer start at login. (A copy that's running now keeps running.)"),
+            Ok(false) => println!("ferry wasn't set to start at login."),
+            Err(e) => {
+                eprintln!("error: couldn't remove the login entry: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     let store = match std::fs::create_dir_all(&cfg.dir).and_then(|_| Store::open(cfg.dir.clone())) {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -92,30 +123,25 @@ fn main() {
         }
     };
 
+    let dir = absolute_display(&cfg.dir);
+    let ip = util::lan_ip();
+    let link = format!("http://{}:{}/?k={token}", ip.as_deref().unwrap_or("<your-pc-ip>"), cfg.port);
+
+    if let Mode::Install = cfg.mode {
+        install_at_login(&cfg, &dir);
+        print_link(&link, cfg.qr && ip.is_some());
+        return;
+    }
+
     let listener = TcpListener::bind(("0.0.0.0", cfg.port)).unwrap_or_else(|e| {
         eprintln!("error: can't listen on port {}: {e}", cfg.port);
         std::process::exit(1);
     });
 
-    let ip = util::lan_ip();
-    let link = format!("http://{}:{}/?k={token}", ip.as_deref().unwrap_or("<your-pc-ip>"), cfg.port);
-    let dir = std::fs::canonicalize(&cfg.dir).unwrap_or(cfg.dir.clone());
-    // On Windows `canonicalize` returns the long-path form `\\?\C:\...`;
-    // show the normal one.
-    let dir = dir.display().to_string();
-    let dir = dir.strip_prefix(r"\\?\").unwrap_or(&dir);
     println!("ferry is running.");
     println!("  Saving to : {dir}");
-    println!("  On your phone (same Wi-Fi), open:\n\n      {link}\n");
     // Only with a real IP: a QR code of "<your-pc-ip>" would be useless.
-    if cfg.qr && ip.is_some() {
-        match qr::QrCode::encode(link.as_bytes()) {
-            Some(code) if util::enable_ansi_colors() => {
-                println!("  or scan this with your phone's camera:\n\n{}", code.to_terminal());
-            }
-            _ => {}
-        }
-    }
+    print_link(&link, cfg.qr && ip.is_some());
     println!("Press Ctrl+C to stop. Unfinished transfers resume next time.");
 
     let active = Arc::new(AtomicUsize::new(0));
@@ -165,6 +191,46 @@ impl ConnGuard {
 impl Drop for ConnGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The folder as a full path, for showing and for the login entry. On Windows
+/// `canonicalize` returns the long-path form `\\?\C:\...`; use the normal one.
+fn absolute_display(dir: &Path) -> String {
+    let full = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()).display().to_string();
+    full.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(full)
+}
+
+fn print_link(link: &str, with_qr: bool) {
+    println!("  On your phone (same Wi-Fi), open:\n\n      {link}\n");
+    if with_qr && util::enable_ansi_colors() {
+        if let Some(code) = qr::QrCode::encode(link.as_bytes()) {
+            println!("  or scan this with your phone's camera:\n\n{}", code.to_terminal());
+        }
+    }
+}
+
+/// `ferry install`: start at login with the same folder and port.
+fn install_at_login(cfg: &Config, dir: &str) {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: can't find ferry's own program file: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut args = vec!["--dir".to_string(), dir.to_string(), "--port".to_string(), cfg.port.to_string()];
+    // On Linux/macOS the output goes to a log, where a QR code is just noise.
+    // On Windows it's a (minimised) console window you can open to scan it.
+    if !cfg.qr || !cfg!(windows) {
+        args.push("--no-qr".into());
+    }
+    match startup::install(&exe, &args) {
+        Ok(msg) => println!("{msg}\n  Saving to : {dir}"),
+        Err(e) => {
+            eprintln!("error: couldn't set up starting at login: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
