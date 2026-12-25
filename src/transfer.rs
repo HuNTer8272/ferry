@@ -135,13 +135,18 @@ pub struct Store {
     // Outer lock: the map. Inner lock: one file. So different files never
     // block each other, only chunks of the same file briefly.
     entries: Mutex<HashMap<String, Arc<Mutex<Entry>>>>,
+    /// Held while a finished file picks its final name and is renamed there.
+    /// Without it, two files finishing at once could both see `photo.jpg` as
+    /// free, and the second rename would silently replace the first file.
+    /// `Mutex<()>` guards no data, just a stretch of code.
+    naming: Mutex<()>,
 }
 
 impl Store {
     pub fn open(dest: PathBuf) -> io::Result<Self> {
         let state_dir = dest.join(".ferry");
         fs::create_dir_all(&state_dir)?;
-        Ok(Store { dest, state_dir, entries: Mutex::new(HashMap::new()) })
+        Ok(Store { dest, state_dir, entries: Mutex::new(HashMap::new()), naming: Mutex::new(()) })
     }
 
     fn entry(&self, key: &FileKey) -> Result<Arc<Mutex<Entry>>, Error> {
@@ -315,6 +320,10 @@ impl Store {
     /// Whichever step a crash interrupts, the next call can tell from the
     /// disk what already happened and finish the job.
     fn finalize(&self, e: &mut Entry) -> Result<(), Error> {
+        // Lock order is always "entry, then naming", never the reverse, so two
+        // threads can't each wait for the lock the other one holds (deadlock).
+        // The guard unlocks automatically when it goes out of scope.
+        let _naming = self.naming.lock().unwrap();
         let rel = if e.part_path.exists() {
             // The rename hasn't happened yet. Reuse the logged target, unless
             // something else took that name in the meantime.
@@ -530,6 +539,39 @@ mod tests {
         fs::remove_file(dest.join("photo.jpg")).unwrap();
         let st = Store::open(dest.clone()).unwrap().status(&k).unwrap();
         assert!(st.saved_as.is_none() && st.done.is_empty());
+    }
+
+    #[test]
+    fn files_finishing_together_never_overwrite_each_other() {
+        // Two different files that get the same name, finishing at the same
+        // moment (the phone sends 2 files in parallel). Repeated, because a
+        // race only shows up some of the time.
+        for round in 0..30 {
+            let dest = temp_dest(&format!("race-{round}"));
+            let store = Arc::new(Store::open(dest.clone()).unwrap());
+            // A Barrier makes both threads wait until both are ready, then
+            // releases them together: the best way to provoke a race.
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let threads: Vec<_> = [b"aaaa", b"bbbb"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, data)| {
+                    let (store, barrier) = (Arc::clone(&store), Arc::clone(&barrier));
+                    std::thread::spawn(move || {
+                        let k = FileKey { rel_path: "same.txt".into(), size: 4, mtime_ms: i as u64 };
+                        store.status(&k).unwrap();
+                        barrier.wait();
+                        store.write_chunk(&k, 0, data, crc32(data)).unwrap().unwrap()
+                    })
+                })
+                .collect();
+            let mut saved: Vec<String> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+            saved.sort();
+            assert_eq!(saved, ["same (1).txt", "same.txt"], "round {round}: both need their own name");
+            let mut contents: Vec<Vec<u8>> = saved.iter().map(|s| fs::read(dest.join(s)).unwrap()).collect();
+            contents.sort();
+            assert_eq!(contents, [b"aaaa".to_vec(), b"bbbb".to_vec()], "round {round}: a file was overwritten");
+        }
     }
 
     #[test]

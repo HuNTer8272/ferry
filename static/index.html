@@ -58,6 +58,7 @@
     <button class="tab on" id="tab-send">Send to PC</button>
     <button class="tab" id="tab-get">Get from PC</button>
   </div>
+  <div id="err"></div>
 
   <div id="get-view" hidden>
     <div class="crumbs" id="crumbs"></div>
@@ -80,7 +81,6 @@
   <div class="hint">Keep this tab open with the screen on. If the PC goes off or Wi-Fi drops,
     it waits and continues automatically. If you close the tab, pick the same files again and
     it resumes from where it stopped.</div>
-  <div id="err"></div>
 
   <ul id="list"><li class="empty">Pick files or a folder to send to your PC.</li></ul>
   </div>
@@ -140,7 +140,11 @@ async function retry(fn, it) {
     try { const r = await fn(); setOnline(true); if (it.state === "wait") setState(it, "", "Sending…"); return r; }
     catch (e) {
       if (e.fatal) throw e;
+      // Only a failed connection means the PC is unreachable. Any HTTP answer
+      // means it's there, so say what it said.
       if (e.status === 507) { setOnline(true); setState(it, "wait", "PC disk is full — free up space on the PC"); }
+      else if (e.status === 503) { setOnline(true); setState(it, "wait", "PC is busy, retrying…"); }
+      else if (e.status >= 500) { setOnline(true); setState(it, "wait", "PC error: " + e.message + " — retrying"); }
       else if (e.status !== 422) { setOnline(false); setState(it, "wait", "Waiting for PC…"); }
       await sleep(delay); delay = Math.min(delay * 2, 8000);
     }
