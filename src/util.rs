@@ -259,6 +259,22 @@ pub fn is_strong_token(t: &str) -> bool {
     t.len() >= TOKEN_LEN && t.bytes().all(|b| TOKEN_ALPHABET.contains(&b))
 }
 
+/// Days since 1970-01-01 -> (year, month 1-12, day 1-31). Howard Hinnant's
+/// `civil_from_days` algorithm: it shifts the year to start in March, so the
+/// leap day is the last day of the year and the month lengths become regular.
+pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month as u32, day as u32)
+}
+
 /// Write a secret (like the access key) so only your user account can read it.
 ///
 /// On Linux/macOS a new file is normally readable by everyone on the machine

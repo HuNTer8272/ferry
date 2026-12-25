@@ -21,6 +21,9 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
 
+      # Keeps compiled dependencies between runs (aws-lc takes a while to build).
+      - uses: Swatinem/rust-cache@v2
+
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 

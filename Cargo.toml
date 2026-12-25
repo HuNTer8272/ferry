@@ -2,9 +2,15 @@
 name = "ferry"
 version = "0.1.0"
 edition = "2021"
-description = "Resumable phone-to-PC bulk file transfer. Zero dependencies, std only."
+description = "Resumable phone-to-PC bulk file transfer over HTTPS. Std only, plus rustls for encryption."
 
+# Only for HTTPS. Everything else (HTTP, transfers, QR codes) is hand-written.
+# aws-lc-rs is the crypto library under rustls and rcgen (rustls' default,
+# with post-quantum key exchange); its `digest` gives the SHA-256 fingerprint.
 [dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
+aws-lc-rs = "1"
 
 [profile.release]
 opt-level = 3

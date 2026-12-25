@@ -3,20 +3,34 @@ and checks the transfer resumes and the final file is byte-identical.
 
 Run:  cargo build --release && python3 tests/resume_test.py
 """
-import atexit, hashlib, http.client, json, os, socket, subprocess, sys, tempfile, time, urllib.parse, zlib
+import atexit, hashlib, http.client, json, os, socket, ssl, subprocess, sys, tempfile, time, urllib.parse, zlib
 
 BIN = os.path.join(os.path.dirname(__file__), "..", "target", "release",
                    "ferry.exe" if os.name == "nt" else "ferry")
 PORT = 18787
 CHUNK = 4 * 1024 * 1024
 
+# Like the phone after tapping "continue": accept ferry's self-signed
+# certificate. The test checks separately that it's the one saved on the PC.
+CTX = ssl.create_default_context()
+CTX.check_hostname = False
+CTX.verify_mode = ssl.CERT_NONE
+
+
+def connect(tls=True, timeout=10):
+    if tls:
+        return http.client.HTTPSConnection("127.0.0.1", PORT, timeout=timeout, context=CTX)
+    return http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout)
+
 
 def start(dest, *extra):
     p = subprocess.Popen([BIN, "--dir", dest, "--port", str(PORT), *extra], stdout=subprocess.PIPE, text=True)
     atexit.register(p.kill)  # never leave a server holding the port, even if the test crashes
-    for _ in range(50):
+    for _ in range(100):
         try:
-            http.client.HTTPConnection("127.0.0.1", PORT, timeout=1).request("GET", "/")
+            c = connect("--no-tls" not in extra, timeout=1)
+            c.request("GET", "/")
+            c.getresponse().read()
             break
         except OSError:
             time.sleep(0.1)
@@ -24,8 +38,8 @@ def start(dest, *extra):
     return p, key
 
 
-def call(method, path, params, body=None, headers=None):
-    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+def call(method, path, params, body=None, headers=None, tls=True):
+    c = connect(tls)
     c.request(method, path + "?" + urllib.parse.urlencode(params), body=body, headers=headers or {})
     r = c.getresponse()
     return r.status, r.read()
@@ -55,6 +69,20 @@ def main():
     s, _ = call("GET", "/api/status", {**meta, "k": "wrong"})
     check(s == 403, "wrong key is rejected")
 
+    def served_cert():
+        with CTX.wrap_socket(socket.create_connection(("127.0.0.1", PORT), timeout=5)) as sock:
+            return sock.getpeercert(binary_form=True), sock.version()
+    cert_file = os.path.join(dest, ".ferry", "tls-cert.der")
+    cert, version = served_cert()
+    check(cert == open(cert_file, "rb").read() and version in ("TLSv1.2", "TLSv1.3"),
+          f"https: the PC serves its saved certificate ({version})")
+
+    c = connect(tls=False)
+    c.request("GET", "/?k=" + key)
+    r = c.getresponse()
+    check(r.status == 307 and r.getheader("Location") == f"https://127.0.0.1:{PORT}/?k={key}",
+          f"plain http is sent to https: {r.status} -> {r.getheader('Location')}")
+
     s, b = call("GET", "/api/status", {**meta, "k": key})
     st = json.loads(b)
     check(s == 200 and st["total"] == 6 and st["done"] == [], "fresh status: 6 chunks, none done")
@@ -72,6 +100,7 @@ def main():
     print("     ...server killed, restarting...")
     p, key2 = start(dest)
     check(key2 == key, "access key survives restart (phone link still works)")
+    check(served_cert()[0] == cert, "certificate survives restart (no new phone warning)")
 
     s, b = call("GET", "/api/status", {**meta, "k": key})
     st = json.loads(b)
@@ -115,7 +144,7 @@ def main():
     # Announce a 4 MB body with a wrong key but send none: the server must
     # answer 403 right away instead of waiting to read (and allocate) it.
     q = urllib.parse.urlencode({**meta, "k": "wrong", "chunk": 0})
-    with socket.create_connection(("127.0.0.1", PORT), timeout=5) as sock:
+    with CTX.wrap_socket(socket.create_connection(("127.0.0.1", PORT), timeout=5)) as sock:
         sock.sendall(f"PUT /api/chunk?{q} HTTP/1.1\r\nHost: x\r\nX-Crc32: 0\r\n"
                      f"Content-Length: {CHUNK}\r\n\r\n".encode())
         try:
@@ -144,7 +173,7 @@ def main():
     check(entry["name"] == "data.bin" and entry["size"] == len(blob) and not entry["dir"], "folder listing has sizes")
 
     def download(path, headers=None):
-        c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+        c = connect()
         c.request("GET", "/api/download?" + urllib.parse.urlencode({"k": key, "path": path}), headers=headers or {})
         r = c.getresponse()
         return r.status, dict(r.getheaders()), r.read()
@@ -162,7 +191,7 @@ def main():
     check(s == 416, "range past the end is rejected (416)")
     bad = [download(p)[0] for p in ("../outside.txt", ".ferry/key", "restore/../../x", "restore")]
     check(bad == [404, 404, 404, 400], f"downloads can't escape the folder or read .ferry: {bad}")
-    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+    c = connect()
     c.request("GET", "/api/download?" + urllib.parse.urlencode({"k": "wrong", "path": "restore/data.bin"}))
     check(c.getresponse().status == 403, "downloads need the key")
 
@@ -172,24 +201,26 @@ def main():
     try:
         s, _ = call("GET", "/api/status", {**meta, "k": key})
     except OSError:
-        # The server answers 503 and closes without reading the request, so the
-        # OS may reset the connection first. The phone retries either way.
-        s = 503
+        # Over https a busy PC just closes the connection (a "busy" answer
+        # would need a whole handshake first). The phone retries either way.
+        s = "closed"
     for c in idle:
         c.close()
     time.sleep(0.5)
     s2, _ = call("GET", "/api/status", {**meta, "k": key})
-    check(s == 503 and s2 == 200, f"connection limit: busy -> {s}, after closing -> {s2}")
+    check(s == "closed" and s2 == 200, f"connection limit: busy -> {s}, after closing -> {s2}")
 
-    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+    c = connect()
     c.request("GET", "/")
     h = c.getresponse().headers
     check(h.get("X-Content-Type-Options") == "nosniff" and h.get("Referrer-Policy") == "no-referrer"
           and "frame-ancestors 'none'" in (h.get("Content-Security-Policy") or ""),
           "page is sent with security headers")
     if os.name != "nt":
-        mode = os.stat(os.path.join(dest, ".ferry", "key")).st_mode & 0o777
-        check(mode == 0o600, f"key file is readable only by its owner: {oct(mode)}")
+        modes = [os.stat(os.path.join(dest, ".ferry", f)).st_mode & 0o777 for f in ("key", "tls-key.der")]
+        check(modes == [0o600, 0o600], f"key files are readable only by their owner: {list(map(oct, modes))}")
+    s, _ = download(".ferry/tls-key.der")[:2]
+    check(s == 404, "the certificate's private key can't be downloaded")
 
     # `ferry new-key`: the old link stops working after a restart.
     p.kill(); p.wait()
@@ -207,6 +238,12 @@ def main():
     s3, _ = call("GET", "/api/status", {**meta, "k": key3})
     check(s1 == 403 and s2 == 403 and b"--no-share" in b1 and s3 == 200,
           f"--no-share: list -> {s1}, download -> {s2}, sending still works -> {s3}")
+
+    # --no-tls: plain http still works, for anyone who really wants it.
+    p.kill(); p.wait()
+    p, _ = start(dest, "--no-tls")
+    s, _ = call("GET", "/api/status", {**meta, "k": key3}, tls=False)
+    check(s == 200, f"--no-tls serves plain http: {s}")
 
     p.kill()
     print(f"\nAll {ok} checks passed.")

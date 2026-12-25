@@ -7,7 +7,9 @@ Wi-Fi drops**. Every file is split into 4 MB chunks, the PC records each chunk i
 written, and the phone only ever sends the chunks that are missing, similar to how BitTorrent works.
 
 - Nothing to install on the phone: it uses the phone's browser
-- One small Rust binary on the PC, **zero dependencies** (standard library only)
+- One small Rust binary on the PC. Everything is hand-written on the standard library (HTTP,
+  transfers, QR codes) except the encryption, which uses `rustls`
+- **Encrypted (HTTPS)**: nobody else on the Wi-Fi can see your files or the access key
 - Survives the PC being killed or rebooted mid-transfer; the phone link keeps working
 - CRC-32 checksum on every chunk; corrupted chunks are rejected and re-sent
 - Sends whole folders, keeps folder structure and original modified dates
@@ -31,9 +33,15 @@ written, and the phone only ever sends the chunks that are missing, similar to h
    cargo run --release -- --dir "D:\PhoneBackup"
    ```
    (or `./target/release/ferry --dir ~/PhoneBackup --port 8787`)
-3. It prints a link like `http://192.168.1.5:8787/?k=abc23xyz2mnp` and a QR code of it.
+3. It prints a link like `https://192.168.1.5:8787/?k=abc23xyz2mnp` and a QR code of it.
    Scan the QR code with your phone's camera (or type the link; same Wi-Fi), tap
    **＋ Files** or **＋ Folder**, then **Send**. Use `--no-qr` to hide the QR code.
+4. The first time, the phone warns **"Your connection is not private"**. That's expected: ferry
+   makes its own certificate, because no certificate authority can vouch for a PC at home.
+   Tap **Advanced → Proceed**. The connection is still fully encrypted. To be sure it's your
+   PC, compare the certificate's SHA-256 fingerprint (tap the address bar's lock/warning icon →
+   certificate details) with the one ferry printed. The certificate is saved in `.ferry/`, so
+   it stays the same after restarts.
 
 **Windows:** allow `ferry.exe` through the firewall on *Private networks* the first time.
 
@@ -78,6 +86,8 @@ entry on Windows, a systemd user service on Linux, a LaunchAgent on macOS; no ad
   crash, the log can only ever under-report, never claim data that isn't on disk.
 - **Concurrency:** one thread per connection, a lock per file. Disk writes happen outside the
   lock, so chunks of the same file are written in parallel.
+- **Encryption:** every connection is TLS (1.3, or 1.2 for old browsers) with a certificate the
+  PC made for itself. Someone who types `http://` is redirected to `https://`.
 
 ## Code map (good reading order for learning Rust)
 
@@ -90,6 +100,7 @@ entry on Windows, a systemd user service on Linux, a LaunchAgent on macOS; no ad
 | `src/restore.rs` | PC → phone downloads: safe path checks, HTTP ranges, dates by hand |
 | `src/startup.rs` | `#[cfg]` per operating system, running other programs with `Command` |
 | `src/qr.rs` | A QR code encoder from scratch: bit packing, Reed–Solomon over GF(256), masks |
+| `src/tls.rs` | HTTPS with `rustls`: a self-signed certificate, an enum that implements `Read`/`Write` |
 | `static/index.html` | Phone UI: chunking with `Blob.slice`, parallel workers, retry/backoff |
 
 ## Tests
@@ -103,7 +114,8 @@ The end-to-end test checks: wrong key rejected, bad checksum rejected, chunks ou
 **kill -9 of the server then resume**, duplicate chunks harmless, byte-identical output
 (SHA-256), modified time kept, re-send skipped, path traversal blocked, empty files, no body
 read before the key check, `.ferry/` protected, connection limit, downloads (ranges, escapes),
-security headers, `new-key` invalidating the old link, `--no-share`.
+security headers, `new-key` invalidating the old link, `--no-share`, the saved certificate being
+served and kept across restarts, plain `http://` redirected to `https://`, and `--no-tls`.
 
 The unit tests recreate each crash state on disk (mid-rename, lost `.part`, torn log line).
 CI runs everything on Windows, Linux and macOS for every push. Pushing a tag like `v0.2.0`
@@ -114,13 +126,13 @@ builds release binaries for all three.
   this needs a native app (see roadmap).
 - Folder picking on Android depends on the browser version. Selecting many files with
   **＋ Files** always works.
-- Plain HTTP on your local network, with access-key auth but no encryption.
+- The certificate is self-signed, so the phone shows a warning once (and again after the browser
+  forgets your choice). A native app could pin the certificate from the QR code instead.
 
 ## Roadmap
 1. **Native Android app** (Flutter + this Rust core via `flutter_rust_bridge`) → background
-   transfers and whole-storage backup
-2. Auto-discover the PC with mDNS, so no link to type; a QR code for pairing
-3. Switch to `tokio` + `quinn` (QUIC) with TLS encryption; `blake3` hashes
+   transfers, whole-storage backup, no certificate warning
+2. Auto-discover the PC with mDNS, so no link to type
+3. Switch to `tokio` + `quinn` (QUIC); `blake3` hashes
 4. **Google Drive relay:** the phone uploads chunks to Drive when the PC is offline, and the PC
    pulls them later
-5. PC → phone direction (restore)

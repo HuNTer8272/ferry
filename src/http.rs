@@ -4,9 +4,9 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
+use crate::tls::Conn;
 use crate::util::{parse_query, url_decode};
 
 pub struct Request {
@@ -37,15 +37,17 @@ const BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// caller decides (e.g. 0 unless the access key is right) without this module
 /// knowing about keys.
 pub fn read_request(
-    stream: &TcpStream,
+    stream: &mut Conn,
     body_limit: impl FnOnce(&Request) -> usize,
 ) -> Result<Option<Request>, String> {
-    stream.set_read_timeout(Some(HEADER_DEADLINE)).map_err(|e| e.to_string())?;
+    stream.tcp().set_read_timeout(Some(HEADER_DEADLINE)).map_err(|e| e.to_string())?;
     let started = Instant::now();
-    let mut reader = BufReader::new(stream);
+    // `&mut *stream` lends the connection to the reader ("reborrow") instead
+    // of moving it in, so we can still reach the socket through `get_ref`.
+    let mut reader = BufReader::new(&mut *stream);
     let mut header_bytes = 0usize;
 
-    let mut read_line = |reader: &mut BufReader<&TcpStream>| -> Result<String, String> {
+    let mut read_line = |reader: &mut BufReader<&mut Conn>| -> Result<String, String> {
         let mut line = String::new();
         let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
         header_bytes += n;
@@ -96,14 +98,27 @@ pub fn read_request(
         req.body_too_large = true;
         return Ok(Some(req));
     }
-    stream.set_read_timeout(Some(BODY_READ_TIMEOUT)).map_err(|e| e.to_string())?;
+    reader.get_ref().tcp().set_read_timeout(Some(BODY_READ_TIMEOUT)).map_err(|e| e.to_string())?;
     req.body = vec![0u8; len];
     reader.read_exact(&mut req.body).map_err(|e| format!("reading body: {e}"))?;
     Ok(Some(req))
 }
 
-pub fn respond(mut stream: &TcpStream, status: u16, content_type: &str, body: &[u8]) -> io::Result<()> {
-    respond_head(stream, status, content_type, body.len() as u64, &[])?;
+/// `impl Write` accepts anything writable: a `Conn`, a `TcpStream`, or a
+/// `BufWriter` around either.
+pub fn respond(stream: &mut impl Write, status: u16, content_type: &str, body: &[u8]) -> io::Result<()> {
+    respond_with(stream, status, content_type, body, &[])
+}
+
+/// Like `respond`, with extra headers such as `Location`.
+pub fn respond_with(
+    stream: &mut impl Write,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    extra: &[(&str, String)],
+) -> io::Result<()> {
+    respond_head(stream, status, content_type, body.len() as u64, extra)?;
     stream.write_all(body)?;
     stream.flush()
 }
@@ -127,7 +142,7 @@ frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n";
 /// Send only the status line and headers; the caller writes `len` body
 /// bytes afterwards (used to stream big files without loading them).
 pub fn respond_head(
-    mut stream: &TcpStream,
+    stream: &mut impl Write,
     status: u16,
     content_type: &str,
     len: u64,
@@ -136,6 +151,7 @@ pub fn respond_head(
     let reason = match status {
         200 => "OK",
         206 => "Partial Content",
+        307 => "Temporary Redirect",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",

@@ -8,9 +8,11 @@ mod http;
 mod qr;
 mod restore;
 mod startup;
+mod tls;
 mod transfer;
 mod util;
 
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,9 +35,11 @@ const MAX_CONNECTIONS: usize = 32;
 const WRONG_KEY_DELAY: Duration = Duration::from_secs(1);
 /// Unfinished transfers untouched this long are deleted at startup.
 const STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);
+/// The TLS handshake must finish within this time.
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 
 const USAGE: &str = "\
-Usage: ferry [--dir <folder>] [--share <folder> | --no-share] [--port <port>] [--no-qr]
+Usage: ferry [--dir <folder>] [--share <folder> | --no-share] [--port <port>] [--no-qr] [--no-tls]
        ferry install [same options]   start ferry by itself whenever you log in
        ferry uninstall                stop starting it at login
        ferry new-key [--dir <folder>] make a new link; the old one stops working
@@ -44,7 +48,8 @@ Usage: ferry [--dir <folder>] [--share <folder> | --no-share] [--port <port>] [-
   --share     folder the phone can download from (default: the --dir folder)
   --no-share  the phone can only send, not download anything
   --port      port to listen on                  (default: 8787)
-  --no-qr     don't print the QR code of the link";
+  --no-qr     don't print the QR code of the link
+  --no-tls    plain http, without encryption (not recommended)";
 
 enum Mode {
     Run,
@@ -60,6 +65,13 @@ struct Config {
     no_share: bool,
     port: u16,
     qr: bool,
+    tls: bool,
+}
+
+impl Config {
+    fn scheme(&self) -> &'static str {
+        if self.tls { "https" } else { "http" }
+    }
 }
 
 /// Everything the connection threads share, behind one `Arc`.
@@ -68,6 +80,8 @@ struct App {
     /// `None` when started with `--no-share`: downloads are turned off.
     share: Option<restore::Share>,
     token: String,
+    /// `None` with `--no-tls`.
+    tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -78,6 +92,7 @@ fn parse_args() -> Result<Config, String> {
         no_share: false,
         port: 8787,
         qr: true,
+        tls: true,
     };
     // `peekable` lets us look at the first argument without consuming it.
     let mut args = std::env::args().skip(1).peekable();
@@ -99,6 +114,7 @@ fn parse_args() -> Result<Config, String> {
             }
             "--no-share" => cfg.no_share = true,
             "--no-qr" => cfg.qr = false,
+            "--no-tls" => cfg.tls = false,
             "--help" | "-h" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -138,7 +154,7 @@ fn main() {
         });
         let ip = util::lan_ip();
         println!("Made a new access key. The old link no longer works.");
-        print_link(&make_link(ip.as_deref(), cfg.port, &token), cfg.qr && ip.is_some());
+        print_link(&make_link(&cfg, ip.as_deref(), &token), cfg.qr && ip.is_some());
         println!("If ferry is running right now, close it and start it again so it uses the new key.");
         return;
     }
@@ -179,7 +195,7 @@ fn main() {
     let dir = absolute_display(&cfg.dir);
     let shared = share.as_ref().map(|s| absolute_display(s.root()));
     let ip = util::lan_ip();
-    let link = make_link(ip.as_deref(), cfg.port, &token);
+    let link = make_link(&cfg, ip.as_deref(), &token);
 
     if let Mode::Install = cfg.mode {
         // Only pass --share on if it was given; otherwise it follows --dir.
@@ -187,6 +203,17 @@ fn main() {
         print_link(&link, cfg.qr && ip.is_some());
         return;
     }
+
+    let tls = match cfg.tls {
+        false => None,
+        true => match tls::load_or_create(&cfg.dir.join(".ferry"), ip.as_deref()) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("error: can't set up HTTPS: {e}\n(start with --no-tls to run without encryption)");
+                std::process::exit(1);
+            }
+        },
+    };
 
     let listener = TcpListener::bind(("0.0.0.0", cfg.port)).unwrap_or_else(|e| {
         eprintln!("error: can't listen on port {}: {e}", cfg.port);
@@ -201,9 +228,23 @@ fn main() {
     }
     // Only with a real IP: a QR code of "<your-pc-ip>" would be useless.
     print_link(&link, cfg.qr && ip.is_some());
+    match &tls {
+        Some(t) => {
+            if t.is_new {
+                println!("  Made a new HTTPS certificate for this PC.");
+            }
+            println!(
+                "  The phone warns that the connection isn't private the first time: that's expected,\n  \
+                 ferry made its own certificate. Tap \"Advanced\" and continue to the page.\n  \
+                 To be sure it's this PC, the certificate's SHA-256 fingerprint is\n      {}\n",
+                t.fingerprint
+            );
+        }
+        None => println!("  Warning: --no-tls, so files and the key travel unencrypted over the Wi-Fi.\n"),
+    }
     println!("Press Ctrl+C to stop. Unfinished transfers resume next time.");
 
-    let app = Arc::new(App { store, share, token });
+    let app = Arc::new(App { store, share, token, tls: tls.map(|t| t.config) });
     let active = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
         let stream = match conn {
@@ -216,8 +257,13 @@ fn main() {
         // `let ... else`: bind the value if the pattern matches, otherwise run
         // the else block, which must leave the loop iteration (`continue`).
         let Some(guard) = ConnGuard::acquire(&active) else {
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-            let _ = http::respond(&stream, 503, TEXT, b"busy, try again");
+            // Over https, even "busy" would need a whole handshake first, on
+            // this one accepting thread; just close, and the phone retries.
+            if app.tls.is_none() {
+                let mut stream = stream;
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = http::respond(&mut stream, 503, TEXT, b"busy, try again");
+            }
             continue;
         };
         let app = Arc::clone(&app);
@@ -260,8 +306,8 @@ fn absolute_display(dir: &Path) -> String {
     full.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(full)
 }
 
-fn make_link(ip: Option<&str>, port: u16, token: &str) -> String {
-    format!("http://{}:{port}/?k={token}", ip.unwrap_or("<your-pc-ip>"))
+fn make_link(cfg: &Config, ip: Option<&str>, token: &str) -> String {
+    format!("{}://{}:{}/?k={token}", cfg.scheme(), ip.unwrap_or("<your-pc-ip>"), cfg.port)
 }
 
 fn print_link(link: &str, with_qr: bool) {
@@ -288,6 +334,9 @@ fn install_at_login(cfg: &Config, dir: &str, share: Option<&str>) {
     }
     if cfg.no_share {
         args.push("--no-share".into());
+    }
+    if !cfg.tls {
+        args.push("--no-tls".into());
     }
     // On Linux/macOS the output goes to a log, where a QR code is just noise.
     // On Windows it's a (minimised) console window you can open to scan it.
@@ -353,6 +402,16 @@ impl From<(u16, &'static str, Vec<u8>)> for Reply {
 fn handle(stream: TcpStream, app: &App) {
     // If the phone vanishes mid-response, don't keep this thread forever.
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let mut conn = match &app.tls {
+        None => tls::Conn::Plain(stream),
+        Some(config) => match tls::accept(config, stream, HANDSHAKE_DEADLINE) {
+            Ok(tls::Accepted::Tls(conn)) => conn,
+            Ok(tls::Accepted::PlainHttp(stream)) => return redirect_to_https(stream),
+            // Most often the phone hasn't accepted the certificate yet and
+            // hung up; it tries again once you tap "continue".
+            Err(_) => return,
+        },
+    };
 
     // Only an authorised chunk upload may send a body. Checking this before
     // reading means a stranger on the Wi-Fi can't make us allocate 4 MB per
@@ -364,23 +423,22 @@ fn handle(stream: TcpStream, app: &App) {
             0
         }
     };
-    let reply = match http::read_request(&stream, body_limit) {
+    let reply = match http::read_request(&mut conn, body_limit) {
         Ok(Some(req)) => route(&req, app),
         Ok(None) => return,
         Err(e) => (400, TEXT, e.into_bytes()).into(),
     };
-    match reply {
-        Reply::Data(status, ctype, body) => {
-            let _ = http::respond(&stream, status, ctype, &body);
-        }
-        Reply::File { status, headers, file, start, len } => {
-            let _ = send_file(&stream, status, &headers, file, start, len);
-        }
+    let sent = match reply {
+        Reply::Data(status, ctype, body) => http::respond(&mut conn, status, ctype, &body),
+        Reply::File { status, headers, file, start, len } => send_file(&mut conn, status, &headers, file, start, len),
+    };
+    if sent.is_ok() {
+        conn.finish();
     }
 }
 
 fn send_file(
-    stream: &TcpStream,
+    conn: &mut tls::Conn,
     status: u16,
     headers: &[(&'static str, String)],
     mut file: std::fs::File,
@@ -388,13 +446,41 @@ fn send_file(
     len: u64,
 ) -> std::io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
-    http::respond_head(stream, status, "application/octet-stream", len, headers)?;
     file.seek(SeekFrom::Start(start))?;
+    // Collect the output in 64 KB pieces: far fewer system calls, and over
+    // TLS full-size encrypted records instead of many small ones.
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, conn);
+    http::respond_head(&mut out, status, "application/octet-stream", len, headers)?;
     // `take` limits the reader to `len` bytes; `io::copy` streams them through
-    // a small buffer, so even a 10 GB video never sits in memory.
-    let mut out = stream;
+    // the buffer, so even a 10 GB video never sits in memory.
     std::io::copy(&mut file.take(len), &mut out)?;
-    Ok(())
+    out.flush()
+}
+
+/// Someone opened `http://` on the https port (typed it, or an old link):
+/// send them to the same place over `https://`.
+fn redirect_to_https(stream: TcpStream) {
+    let mut conn = tls::Conn::Plain(stream);
+    let Ok(Some(req)) = http::read_request(&mut conn, |_| 0) else { return };
+    // Only characters a host name or IP and port can have; anything else
+    // could be an attempt to inject text into our response headers.
+    let host = req.headers.get("host").filter(|h| {
+        !h.is_empty() && h.len() <= 255 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+    });
+    let Some(host) = host else {
+        let _ = http::respond(&mut conn, 400, TEXT, b"ferry uses https: open the https:// link it printed");
+        return;
+    };
+    let mut location = format!("https://{host}/");
+    // Keep the key from the link so the page opens ready to use. It already
+    // crossed the network unencrypted in this request; repeating it changes nothing.
+    if let Some(k) = req.query.get("k").filter(|k| k.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        location.push_str(&format!("?k={k}"));
+    }
+    let body = format!("ferry uses https: {location}");
+    // 307 (temporary), not 301: browsers remember a 301 forever, which would
+    // break the link if you ever start ferry with --no-tls.
+    let _ = http::respond_with(&mut conn, 307, TEXT, body.as_bytes(), &[("Location", location)]);
 }
 
 fn route(req: &http::Request, app: &App) -> Reply {
