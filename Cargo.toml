@@ -1,0 +1,11 @@
+[package]
+name = "ferry"
+version = "0.1.0"
+edition = "2021"
+description = "Resumable phone-to-PC bulk file transfer. Zero dependencies, std only."
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true

@@ -1,0 +1,91 @@
+# ferry
+
+Resumable bulk file transfer from your **phone to your PC** over Wi-Fi, written in Rust.
+
+Unlike Quick Share and similar apps, a transfer **doesn't fail if the PC sleeps, crashes or the
+Wi-Fi drops**. Every file is split into 4 MB chunks, the PC records each chunk it has safely
+written, and the phone only ever sends the chunks that are missing, similar to how BitTorrent works.
+
+- Nothing to install on the phone: it uses the phone's browser
+- One small Rust binary on the PC, **zero dependencies** (standard library only)
+- Survives the PC being killed or rebooted mid-transfer; the phone link keeps working
+- CRC-32 checksum on every chunk; corrupted chunks are rejected and re-sent
+- Sends whole folders, keeps folder structure and original modified dates
+- Skips files already on the PC, so re-running a backup only sends new files
+- An access key in the link stops others on the same Wi-Fi from sending to your PC
+- Blocks path traversal (`../../`), so files can never land outside the chosen folder
+
+## Run it
+
+1. Install Rust from https://rustup.rs
+2. On the PC:
+   ```sh
+   cargo run --release -- --dir "D:\PhoneBackup"
+   ```
+   (or `./target/release/ferry --dir ~/PhoneBackup --port 8787`)
+3. It prints a link like `http://192.168.1.5:8787/?k=abc23xyz`. Open it on your phone
+   (same Wi-Fi), tap **＋ Files** or **＋ Folder**, then **Send**.
+
+**Windows:** allow `ferry.exe` through the firewall on *Private networks* the first time.
+
+### If something interrupts it
+- **PC turns off or Wi-Fi drops:** leave the page open. It shows "waiting to reconnect" and
+  continues on its own once ferry is running again.
+- **Phone tab was closed:** open the link again, pick the same files, and press Send. Finished
+  files are skipped and half-done ones continue from the last chunk.
+
+## How it works
+
+```
+ Phone (browser)                                PC (ferry, Rust)
+ ───────────────                                ─────────────────
+ GET  /api/status?path&size&mtime   ───────►    looks up .ferry/<id>.log
+                                    ◄───────    {"total":50,"done":[0,1,2,7]}
+ PUT  /api/chunk?...&chunk=3        ───────►    check CRC → write at offset 3×4MB
+      X-Crc32: 9a3f..   (4 MB body)             → fsync → append "3" to log
+ ... 3 chunks in parallel, retry forever        all chunks done → rename .part
+     with exponential backoff ...                 to DCIM/Camera/IMG_001.jpg
+```
+
+- **File identity** = path + size + modified time, hashed (FNV-1a) into the state file name.
+- **Crash safety:** a chunk is added to the log only *after* its data is `fsync`ed. After a
+  crash, the log can only ever under-report, never claim data that isn't on disk.
+- **Concurrency:** one thread per connection, a lock per file. Disk writes happen outside the
+  lock, so chunks of the same file are written in parallel.
+
+## Code map (good reading order for learning Rust)
+
+| File | What it teaches |
+|---|---|
+| `src/util.rs` | `const fn` (CRC table built at compile time), iterators, byte handling, unit tests |
+| `src/http.rs` | Parsing a protocol with `BufRead`, error handling with `Result` and `?` |
+| `src/transfer.rs` | Structs/enums, `Arc<Mutex<_>>` shared state, file I/O, `From` for errors |
+| `src/main.rs` | CLI args, `TcpListener`, threads, routing with `match` |
+| `static/index.html` | Phone UI: chunking with `Blob.slice`, parallel workers, retry/backoff |
+
+## Tests
+
+```sh
+cargo test                                         # unit tests
+cargo build --release && python3 tests/resume_test.py   # end-to-end, kills the server midway
+```
+
+The end-to-end test checks: wrong key rejected, bad checksum rejected, chunks out of order,
+**kill -9 of the server then resume**, duplicate chunks harmless, byte-identical output
+(SHA-256), modified time kept, re-send skipped, path traversal blocked, empty files.
+
+## Current limits
+- The phone tab has to stay open in the foreground. Browsers pause background tabs; fixing
+  this needs a native app (see roadmap).
+- Folder picking on Android depends on the browser version. Selecting many files with
+  **＋ Files** always works.
+- Plain HTTP on your local network, with access-key auth but no encryption.
+
+## Roadmap
+1. **Native Android app** (Flutter + this Rust core via `flutter_rust_bridge`) → background
+   transfers and whole-storage backup
+2. Auto-discover the PC with mDNS, so no link to type; a QR code for pairing
+3. Switch to `tokio` + `quinn` (QUIC) with TLS encryption; `blake3` hashes
+4. **Google Drive relay:** the phone uploads chunks to Drive when the PC is offline, and the PC
+   pulls them later
+5. PC → phone direction (restore)

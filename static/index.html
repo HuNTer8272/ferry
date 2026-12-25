@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f1720">
+<title>ferry</title>
+<style>
+  :root { --bg:#0f1720; --card:#17212c; --line:#253241; --text:#e6edf3; --muted:#8b9bab;
+          --accent:#3ddc97; --warn:#f5b041; --err:#ff6b6b; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+         background:var(--bg); color:var(--text); padding:16px; padding-bottom:120px; }
+  h1 { font-size:22px; margin:4px 0 2px; letter-spacing:.5px; }
+  .sub { color:var(--muted); font-size:13px; display:flex; align-items:center; gap:6px; }
+  .dot { width:8px; height:8px; border-radius:50%; background:var(--accent); }
+  .dot.off { background:var(--warn); }
+  .pick { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:18px 0 12px; }
+  .btn { display:flex; align-items:center; justify-content:center; padding:14px; border-radius:12px;
+         background:var(--card); border:1px solid var(--line); color:var(--text);
+         font-weight:600; font-size:15px; cursor:pointer; user-select:none; }
+  .btn:active { transform:scale(.98); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; }
+  .row { display:flex; justify-content:space-between; gap:8px; font-size:13px; color:var(--muted); }
+  .big { font-size:20px; font-weight:700; color:var(--text); }
+  .bar { height:6px; background:var(--line); border-radius:4px; overflow:hidden; margin:10px 0 6px; }
+  .bar > i { display:block; height:100%; width:0; background:var(--accent); transition:width .25s; }
+  ul { list-style:none; padding:0; margin:14px 0 0; }
+  li { padding:10px 2px; border-bottom:1px solid var(--line); }
+  li .name { font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  li .meta { font-size:12px; color:var(--muted); display:flex; justify-content:space-between; }
+  li .bar { height:3px; margin:6px 0 4px; }
+  li.done .meta .st { color:var(--accent); } li.wait .meta .st { color:var(--warn); }
+  li.fail .meta .st { color:var(--err); }
+  .actions { position:fixed; left:0; right:0; bottom:0; padding:12px 16px calc(12px + env(safe-area-inset-bottom));
+             background:linear-gradient(transparent, var(--bg) 30%); display:flex; gap:10px; }
+  .actions .btn { flex:1; }
+  .primary { background:var(--accent); color:#06281a; border:none; }
+  .btn[disabled] { opacity:.4; pointer-events:none; }
+  .hint { color:var(--muted); font-size:12px; margin-top:10px; }
+  .empty { text-align:center; color:var(--muted); padding:30px 0; }
+  .error { background:#3a1717; border:1px solid var(--err); padding:12px; border-radius:12px; margin-top:12px; }
+</style>
+</head>
+<body>
+  <h1>ferry</h1>
+  <div class="sub"><span class="dot" id="dot"></span><span id="conn">Connected to your PC</span></div>
+
+  <div class="pick">
+    <label class="btn">＋ Files<input type="file" id="files" multiple hidden></label>
+    <label class="btn">＋ Folder<input type="file" id="folder" webkitdirectory multiple hidden></label>
+  </div>
+
+  <div class="card">
+    <div class="row"><span class="big" id="pct">0%</span><span id="speed"></span></div>
+    <div class="bar"><i id="totalbar"></i></div>
+    <div class="row"><span id="counts">No files selected</span><span id="bytes"></span></div>
+  </div>
+  <div class="hint">Keep this tab open with the screen on. If the PC goes off or Wi-Fi drops,
+    it waits and continues automatically. If you close the tab, pick the same files again and
+    it resumes from where it stopped.</div>
+  <div id="err"></div>
+
+  <ul id="list"><li class="empty">Pick files or a folder to send to your PC.</li></ul>
+
+  <div class="actions">
+    <button class="btn" id="clear">Clear</button>
+    <button class="btn primary" id="send" disabled>Send</button>
+  </div>
+
+<script>
+"use strict";
+const KEY = new URLSearchParams(location.search).get("k") || "";
+const FILE_PARALLEL = 2;   // files at once (helps with many small photos)
+const CHUNK_PARALLEL = 3;  // chunks at once per file
+const $ = id => document.getElementById(id);
+
+const items = [];            // {file, path, el, bar, st, sent, state}
+const seen = new Set();
+let running = false, paused = false;
+
+// ---------- CRC32 (must match src/util.rs) ----------
+const CRC_TABLE = (() => { const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+  return t; })();
+function crc32(buf) { let c = 0xFFFFFFFF;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0; }
+
+// ---------- helpers ----------
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function human(n) { const u = ["B","KB","MB","GB","TB"]; let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; } return (i ? n.toFixed(1) : n) + " " + u[i]; }
+function qs(it, extra = {}) {
+  return new URLSearchParams({ k: KEY, path: it.path, size: it.file.size, mtime: it.file.lastModified || 0, ...extra }).toString();
+}
+function setOnline(ok) {
+  $("dot").classList.toggle("off", !ok);
+  $("conn").textContent = ok ? "Connected to your PC" : "PC unreachable — waiting to reconnect…";
+}
+function setState(it, cls, text) { it.state = cls; it.el.className = cls; it.st.textContent = text; }
+
+async function api(method, url, body, headers) {
+  const r = await fetch(url, { method, body, headers, cache: "no-store" });
+  if (r.ok) return r.json();
+  const err = new Error(await r.text() || ("HTTP " + r.status));
+  err.fatal = r.status === 400 || r.status === 403;  // 422 (checksum) and 5xx are retried
+  err.status = r.status;
+  throw err;
+}
+
+// Retry forever with exponential backoff. This is what lets a transfer
+// survive the PC sleeping/rebooting or the Wi-Fi dropping.
+async function retry(fn, it) {
+  let delay = 500;
+  for (;;) {
+    while (paused) await sleep(300);
+    try { const r = await fn(); setOnline(true); if (it.state === "wait") setState(it, "", "Sending…"); return r; }
+    catch (e) {
+      if (e.fatal) throw e;
+      if (e.status !== 422) { setOnline(false); setState(it, "wait", "Waiting for PC…"); }
+      await sleep(delay); delay = Math.min(delay * 2, 8000);
+    }
+  }
+}
+
+// ---------- UI ----------
+function addFiles(fileList) {
+  if ($("list").querySelector(".empty")) $("list").innerHTML = "";
+  for (const file of fileList) {
+    const path = file.webkitRelativePath || file.name;
+    const id = path + "|" + file.size + "|" + file.lastModified;
+    if (seen.has(id)) continue; seen.add(id);
+    const el = document.createElement("li");
+    el.innerHTML = `<div class="name"></div><div class="bar"><i></i></div>
+      <div class="meta"><span class="st">Queued</span><span>${human(file.size)}</span></div>`;
+    el.querySelector(".name").textContent = path;
+    $("list").appendChild(el);
+    items.push({ file, path, el, bar: el.querySelector(".bar i"), st: el.querySelector(".st"), sent: 0, state: "queued" });
+  }
+  updateTotals();
+}
+$("files").onchange = e => { addFiles(e.target.files); e.target.value = ""; };
+$("folder").onchange = e => { addFiles(e.target.files); e.target.value = ""; };
+
+$("clear").onclick = () => {
+  if (running) { paused = !paused; $("clear").textContent = paused ? "Resume" : "Pause"; return; }
+  items.length = 0; seen.clear();
+  $("list").innerHTML = '<li class="empty">Pick files or a folder to send to your PC.</li>';
+  updateTotals();
+};
+
+let lastBytes = 0, lastT = performance.now(), speed = 0;
+function updateTotals() {
+  const total = items.reduce((a, it) => a + it.file.size, 0);
+  const sent = items.reduce((a, it) => a + it.sent, 0);
+  const done = items.filter(it => it.state === "done").length;
+  $("pct").textContent = total ? Math.floor(sent / total * 100) + "%" : (items.length && done === items.length ? "100%" : "0%");
+  $("totalbar").style.width = total ? (sent / total * 100) + "%" : "0";
+  $("counts").textContent = items.length ? `${done} / ${items.length} files` : "No files selected";
+  $("bytes").textContent = items.length ? `${human(sent)} / ${human(total)}` : "";
+  const now = performance.now();
+  if (now - lastT > 1000) { speed = (sent - lastBytes) / ((now - lastT) / 1000); lastBytes = sent; lastT = now; }
+  $("speed").textContent = running && !paused && speed > 0 ? human(speed) + "/s" : (paused ? "Paused" : "");
+  $("send").disabled = running || !items.some(it => it.state !== "done");
+  for (const it of items) it.bar.style.width = it.file.size ? (it.sent / it.file.size * 100) + "%" : (it.state === "done" ? "100%" : "0");
+}
+setInterval(() => running && updateTotals(), 500);
+
+// ---------- transfer ----------
+async function sendFile(it) {
+  setState(it, "", "Checking…");
+  const st = await retry(() => api("GET", "/api/status?" + qs(it)), it);
+  if (st.complete) { it.sent = it.file.size; setState(it, "done", "Already on PC ✓"); return; }
+
+  const cs = st.chunkSize, have = new Set(st.done), todo = [];
+  it.sent = 0;
+  for (let i = 0; i < st.total; i++) {
+    if (have.has(i)) it.sent += Math.min(cs, it.file.size - i * cs); else todo.push(i);
+  }
+  setState(it, "", have.size ? `Resuming (${have.size}/${st.total} chunks on PC)` : "Sending…");
+
+  let savedAs = null;
+  const worker = async () => {
+    while (todo.length) {
+      const i = todo.shift();
+      const start = i * cs, end = Math.min(start + cs, it.file.size);
+      const buf = new Uint8Array(await it.file.slice(start, end).arrayBuffer());
+      const crc = crc32(buf).toString(16);
+      const res = await retry(() => api("PUT", "/api/chunk?" + qs(it, { chunk: i }), buf, { "X-Crc32": crc }), it);
+      it.sent += buf.length;
+      if (res.complete) savedAs = res.savedAs;
+    }
+  };
+  await Promise.all(Array.from({ length: CHUNK_PARALLEL }, worker));
+  if (!savedAs) { // another request may have finished it; confirm with the PC
+    const fin = await retry(() => api("GET", "/api/status?" + qs(it)), it);
+    if (!fin.complete) throw new Error("PC is missing chunks, try again");
+    savedAs = fin.savedAs;
+  }
+  it.sent = it.file.size;
+  setState(it, "done", "Saved ✓  " + savedAs);
+}
+
+$("send").onclick = async () => {
+  running = true; paused = false; $("clear").textContent = "Pause"; $("err").innerHTML = "";
+  updateTotals();
+  const queue = items.filter(it => it.state !== "done");
+  const fileWorker = async () => {
+    while (queue.length) {
+      const it = queue.shift();
+      try { await sendFile(it); }
+      catch (e) {
+        setState(it, "fail", "Failed: " + e.message);
+        if (e.status === 403) $("err").innerHTML = '<div class="error">Wrong access key. Open the exact link printed by ferry on your PC.</div>';
+      }
+      updateTotals();
+    }
+  };
+  await Promise.all(Array.from({ length: FILE_PARALLEL }, fileWorker));
+  running = false; paused = false; $("clear").textContent = "Clear"; updateTotals();
+};
+
+if (!KEY) $("err").innerHTML = '<div class="error">No access key in the link. Open the exact link printed by ferry on your PC.</div>';
+</script>
+</body>
+</html>
