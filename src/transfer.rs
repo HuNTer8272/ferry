@@ -54,12 +54,19 @@ pub enum Error {
     BadRequest(String),
     /// Data arrived corrupted; the client should just retry (HTTP 422).
     Checksum,
+    /// The PC's disk is full. Retrying works once space is freed (HTTP 507).
+    DiskFull,
     Io(io::Error),
 }
 
 impl From<io::Error> for Error {
+    // `From` is what the `?` operator uses to convert errors, so every
+    // `io::Error` that bubbles up gets sorted here automatically.
     fn from(e: io::Error) -> Self {
-        Error::Io(e)
+        match e.kind() {
+            io::ErrorKind::StorageFull => Error::DiskFull,
+            _ => Error::Io(e),
+        }
     }
 }
 
@@ -77,6 +84,22 @@ struct Entry {
     final_target: Option<String>,
     /// Set once the file is complete and moved into place (relative to dest).
     saved_as: Option<String>,
+}
+
+impl Entry {
+    /// Forget all progress and start this file from zero.
+    fn restart(&mut self) -> io::Result<()> {
+        // Order matters: reset the log first, then create the .part. A crash
+        // in between just leads to another restart on the next start.
+        create_log(&self.log_path, &self.key)?;
+        // Sparse pre-allocation: reserves the full size without writing zeros.
+        File::create(&self.part_path)?.set_len(self.key.size)?;
+        self.done.fill(false);
+        self.done_count = 0;
+        self.final_target = None;
+        self.saved_as = None;
+        Ok(())
+    }
 }
 
 pub struct Status {
@@ -150,13 +173,7 @@ impl Store {
         // `from_utf8_lossy` instead of `String::from_utf8`: a crash can cut a
         // multi-byte character in half, and that must not make the log unreadable.
         let text = String::from_utf8_lossy(&raw);
-        // Only lines that end in '\n' were written completely. A crash can
-        // leave a torn last line (e.g. "1" from "12"); it must be ignored.
-        let complete = match text.rfind('\n') {
-            Some(i) => &text[..=i],
-            None => "",
-        };
-        for line in complete.lines() {
+        for line in complete_lines(&text) {
             if let Some(path) = line.strip_prefix("DONE ") {
                 saved_as = Some(path.to_string());
             } else if let Some(path) = line.strip_prefix("FINAL ") {
@@ -170,33 +187,69 @@ impl Store {
             // Anything else (e.g. the "#" header) is ignored.
         }
 
+        // Saved earlier, but deleted or moved off the PC since: send it again.
+        if saved_as.as_ref().is_some_and(|s| !self.dest.join(s).exists()) {
+            saved_as = None;
+            final_target = None;
+        }
+
         // No .part file and no rename in progress means either a brand-new
         // transfer or a .part that was lost (deleted by hand, or an older
         // version of ferry crashed mid-rename). Any logged chunks would then
         // point at data that isn't there, so this file starts over.
         let fresh = saved_as.is_none() && final_target.is_none() && !part_path.exists();
+        let mut entry = Entry { key: key.clone(), done, done_count, part_path, log_path, final_target, saved_as };
         if fresh {
-            done.fill(false);
-            done_count = 0;
-            // Order matters: reset the log first, then create the .part. A
-            // crash in between just leads here again on the next start.
-            create_log(&log_path, key)?;
-            // Sparse pre-allocation: reserves the full size without writing zeros.
-            File::create(&part_path)?.set_len(key.size)?;
+            entry.restart()?;
         } else if raw.is_empty() {
-            create_log(&log_path, key)?;
+            create_log(&entry.log_path, key)?;
         } else if !raw.ends_with(b"\n") {
             // End the torn line, so the next record starts on a line of its
             // own instead of being glued onto it ("1" + "3" would read as 13).
-            append_log(&log_path, "")?;
+            append_log(&entry.log_path, "")?;
         }
+        Ok(entry)
+    }
 
-        Ok(Entry { key: key.clone(), done, done_count, part_path, log_path, final_target, saved_as })
+    /// Remove state that's no longer useful: logs of saved files that are
+    /// gone from the PC, and unfinished transfers untouched for `max_age`
+    /// (their sparse .part files can hold gigabytes). Call it at startup,
+    /// before any transfer runs. Returns (entries removed, bytes freed).
+    pub fn cleanup(&self, max_age: Duration) -> io::Result<(usize, u64)> {
+        let (mut removed, mut freed) = (0, 0);
+        for item in fs::read_dir(&self.state_dir)? {
+            let log = item?.path();
+            // `is_none_or`: true when there's no extension, or it isn't "log".
+            if log.extension().is_none_or(|ext| ext != "log") {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&fs::read(&log)?).into_owned();
+            // `next_back` reads from the end, so we don't walk the whole log.
+            let saved = complete_lines(&text).filter_map(|l| l.strip_prefix("DONE ")).next_back();
+            let stale = match saved {
+                Some(saved) => !self.dest.join(saved).exists(),
+                None => fs::metadata(&log)?.modified()?.elapsed().unwrap_or_default() > max_age,
+            };
+            if stale {
+                let part = log.with_extension("part");
+                if let Ok(meta) = fs::metadata(&part) {
+                    freed += meta.len();
+                    fs::remove_file(&part)?;
+                }
+                fs::remove_file(&log)?;
+                removed += 1;
+            }
+        }
+        Ok((removed, freed))
     }
 
     pub fn status(&self, key: &FileKey) -> Result<Status, Error> {
         let entry = self.entry(key)?;
         let mut e = entry.lock().unwrap();
+        // Deleted from the PC while ferry was running: send it again.
+        if e.saved_as.as_ref().is_some_and(|s| !self.dest.join(s).exists()) {
+            e.restart()?;
+        }
         // Empty files have zero chunks, so they're complete immediately. This
         // also finishes a rename that a crash interrupted.
         if e.saved_as.is_none() && e.done_count == e.key.total_chunks() {
@@ -302,6 +355,15 @@ impl Store {
         append_log(&e.log_path, &format!("DONE {rel}"))?;
         e.saved_as = Some(rel);
         Ok(())
+    }
+}
+
+/// The log's lines that were written completely (ended with '\n'). A crash
+/// can leave a torn last line (e.g. "1" from "12"); it must be ignored.
+fn complete_lines(text: &str) -> std::str::Lines<'_> {
+    match text.rfind('\n') {
+        Some(i) => text[..=i].lines(),
+        None => "".lines(),
     }
 }
 
@@ -452,6 +514,57 @@ mod tests {
     }
 
     #[test]
+    fn deleted_file_is_sent_again() {
+        let dest = temp_dest("deleted");
+        let k = key("photo.jpg", 5);
+        let store = Store::open(dest.clone()).unwrap();
+        send_small(&store, &k, b"hello");
+
+        // Deleted while ferry keeps running (state cached in memory).
+        fs::remove_file(dest.join("photo.jpg")).unwrap();
+        let st = store.status(&k).unwrap();
+        assert!(st.saved_as.is_none() && st.done.is_empty(), "must not say 'already on PC'");
+        assert_eq!(store.write_chunk(&k, 0, b"hello", crc32(b"hello")).unwrap().as_deref(), Some("photo.jpg"));
+
+        // Deleted while ferry was off (state read back from the log).
+        fs::remove_file(dest.join("photo.jpg")).unwrap();
+        let st = Store::open(dest.clone()).unwrap().status(&k).unwrap();
+        assert!(st.saved_as.is_none() && st.done.is_empty());
+    }
+
+    #[test]
+    fn disk_full_is_its_own_error() {
+        let e = Error::from(io::Error::from(io::ErrorKind::StorageFull));
+        assert!(matches!(e, Error::DiskFull));
+        assert!(matches!(Error::from(io::Error::from(io::ErrorKind::NotFound)), Error::Io(_)));
+    }
+
+    #[test]
+    fn cleanup_removes_only_stale_state() {
+        let dest = temp_dest("cleanup");
+        let store = Store::open(dest.clone()).unwrap();
+        let kept = key("kept.txt", 1);
+        let gone = key("gone.txt", 1);
+        let unfinished = key("big.bin", 3);
+        send_small(&store, &kept, b"k");
+        send_small(&store, &gone, b"g");
+        fs::remove_file(dest.join("gone.txt")).unwrap();
+        store.status(&unfinished).unwrap(); // started, never finished
+
+        let day = Duration::from_secs(24 * 3600);
+        assert_eq!(store.cleanup(day).unwrap().0, 1, "only the deleted file's log goes");
+        assert!(!log_path(&dest, &gone).exists());
+        assert!(log_path(&dest, &kept).exists(), "still needed to skip re-sends");
+        assert!(part_path(&dest, &unfinished).exists(), "recent, may still resume");
+
+        let (removed, freed) = store.cleanup(Duration::ZERO).unwrap(); // "old" now
+        assert_eq!((removed, freed), (1, 3));
+        assert!(!part_path(&dest, &unfinished).exists());
+        assert!(log_path(&dest, &kept).exists());
+    }
+
+    #[test]
+    #[ignore = "slow on Windows (lots of fsyncs); CI runs it with a low open-file limit"]
     fn many_files_do_not_exhaust_file_handles() {
         // The old code kept every log open; Linux allows ~1024 by default.
         let dest = temp_dest("many-files");

@@ -28,6 +28,8 @@ const MAX_CONNECTIONS: usize = 32;
 /// Every wrong key costs the sender this long, which makes guessing the key
 /// hopeless (at most MAX_CONNECTIONS guesses per second).
 const WRONG_KEY_DELAY: Duration = Duration::from_secs(1);
+/// Unfinished transfers untouched this long are deleted at startup.
+const STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);
 
 const USAGE: &str = "\
 Usage: ferry [--dir <folder>] [--port <port>]
@@ -72,6 +74,11 @@ fn main() {
             std::process::exit(1);
         }
     };
+    match store.cleanup(STALE_AFTER) {
+        Ok((0, _)) => {}
+        Ok((n, freed)) => println!("Cleaned up {n} old transfer record(s), freed {}.", util::human_bytes(freed)),
+        Err(e) => eprintln!("warning: cleanup of .ferry failed: {e}"),
+    }
     // Key is kept in .ferry/key so the phone's link still works after a restart.
     let token: Arc<str> = match load_or_create_token(&cfg.dir) {
         Ok(t) => t.into(),
@@ -227,6 +234,10 @@ fn route(req: &http::Request, store: &Store, token: &str) -> (u16, &'static str,
         Ok(json) => (200, JSON, json.into_bytes()),
         Err(transfer::Error::BadRequest(m)) => (400, TEXT, m.into_bytes()),
         Err(transfer::Error::Checksum) => (422, TEXT, b"checksum mismatch, resend".to_vec()),
+        Err(transfer::Error::DiskFull) => {
+            eprintln!("disk full: free up space in the destination folder, the phone will continue");
+            (507, TEXT, b"PC disk is full".to_vec())
+        }
         Err(transfer::Error::Io(e)) => {
             eprintln!("disk error: {e}");
             (500, TEXT, format!("disk error: {e}").into_bytes())

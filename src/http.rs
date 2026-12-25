@@ -111,6 +111,7 @@ pub fn respond(mut stream: &TcpStream, status: u16, content_type: &str, body: &[
         413 => "Payload Too Large",
         422 => "Unprocessable Entity",
         503 => "Service Unavailable",
+        507 => "Insufficient Storage",
         _ => "Internal Server Error",
     };
     let head = format!(

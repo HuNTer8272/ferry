@@ -95,6 +95,11 @@ def main():
     s, b = call("GET", "/api/status", {**meta, "k": key})
     check(json.loads(b)["complete"], "sending the same file again is skipped (already on PC)")
 
+    os.remove(out)
+    s, b = call("GET", "/api/status", {**meta, "k": key})
+    st = json.loads(b)
+    check(not st["complete"] and st["done"] == [], "file deleted on the PC is sent again")
+
     evil = {"path": "../../../tmp/evil.txt", "size": 3, "mtime": 0, "k": key}
     call("GET", "/api/status", evil)
     s, _ = call("PUT", "/api/chunk", {**evil, "chunk": 0}, b"abc", {"X-Crc32": format(zlib.crc32(b"abc"), "x")})

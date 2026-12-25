@@ -118,7 +118,8 @@ async function retry(fn, it) {
     try { const r = await fn(); setOnline(true); if (it.state === "wait") setState(it, "", "Sending…"); return r; }
     catch (e) {
       if (e.fatal) throw e;
-      if (e.status !== 422) { setOnline(false); setState(it, "wait", "Waiting for PC…"); }
+      if (e.status === 507) { setOnline(true); setState(it, "wait", "PC disk is full — free up space on the PC"); }
+      else if (e.status !== 422) { setOnline(false); setState(it, "wait", "Waiting for PC…"); }
       await sleep(delay); delay = Math.min(delay * 2, 8000);
     }
   }
