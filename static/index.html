@@ -40,12 +40,33 @@
   .hint { color:var(--muted); font-size:12px; margin-top:10px; }
   .empty { text-align:center; color:var(--muted); padding:30px 0; }
   .error { background:#3a1717; border:1px solid var(--err); padding:12px; border-radius:12px; margin-top:12px; }
+  [hidden] { display:none !important; }
+  .tabs { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:16px 0 0; }
+  .tab { padding:10px; border-radius:10px; background:transparent; border:1px solid var(--line);
+         color:var(--muted); font:600 14px system-ui,sans-serif; cursor:pointer; }
+  .tab.on { background:var(--card); color:var(--text); border-color:var(--accent); }
+  .crumbs { margin:16px 0 0; font-size:14px; color:var(--muted); word-break:break-all; }
+  .crumbs a, a.dl { color:var(--accent); text-decoration:none; font-weight:600; }
+  li.dir { cursor:pointer; }
 </style>
 </head>
 <body>
   <h1>ferry</h1>
   <div class="sub"><span class="dot" id="dot"></span><span id="conn">Connected to your PC</span></div>
 
+  <div class="tabs">
+    <button class="tab on" id="tab-send">Send to PC</button>
+    <button class="tab" id="tab-get">Get from PC</button>
+  </div>
+
+  <div id="get-view" hidden>
+    <div class="crumbs" id="crumbs"></div>
+    <ul id="remote"></ul>
+    <div class="hint">Files download to your phone's Downloads folder. If a download is
+      interrupted, retry it from the browser's downloads list and it continues where it stopped.</div>
+  </div>
+
+  <div id="send-view">
   <div class="pick">
     <label class="btn">＋ Files<input type="file" id="files" multiple hidden></label>
     <label class="btn">＋ Folder<input type="file" id="folder" webkitdirectory multiple hidden></label>
@@ -62,8 +83,9 @@
   <div id="err"></div>
 
   <ul id="list"><li class="empty">Pick files or a folder to send to your PC.</li></ul>
+  </div>
 
-  <div class="actions">
+  <div class="actions" id="actions">
     <button class="btn" id="clear">Clear</button>
     <button class="btn primary" id="send" disabled>Send</button>
   </div>
@@ -221,6 +243,73 @@ $("send").onclick = async () => {
   await Promise.all(Array.from({ length: FILE_PARALLEL }, fileWorker));
   running = false; paused = false; $("clear").textContent = "Clear"; updateTotals();
 };
+
+// ---------- get files from the PC ----------
+let remotePath = "";
+
+function emptyRow(list, text) {
+  const li = document.createElement("li");
+  li.className = "empty";
+  li.textContent = text;
+  list.replaceChildren(li);
+}
+
+async function showRemote(path) {
+  remotePath = path;
+  const list = $("remote");
+  emptyRow(list, "Loading…");
+  let res;
+  try { res = await api("GET", "/api/files?" + new URLSearchParams({ k: KEY, path })); setOnline(true); }
+  catch (e) {
+    if (!e.status) setOnline(false);
+    emptyRow(list, e.status === 403 ? "Wrong access key. Open the exact link printed by ferry."
+                  : e.status ? "Couldn't open this folder: " + e.message : "PC unreachable. Tap the tab to try again.");
+    return;
+  }
+  // Breadcrumbs: PC / DCIM / Camera, each one clickable.
+  const crumbs = $("crumbs");
+  const crumb = (label, p) => {
+    const a = document.createElement("a");
+    a.href = "#"; a.textContent = label;
+    a.onclick = ev => { ev.preventDefault(); showRemote(p); };
+    return a;
+  };
+  const parts = path ? path.split("/") : [];
+  crumbs.replaceChildren(crumb("PC", ""));
+  parts.forEach((part, i) => crumbs.append(" / ", crumb(part, parts.slice(0, i + 1).join("/"))));
+
+  if (!res.entries.length) { emptyRow(list, "This folder is empty."); return; }
+  list.replaceChildren();
+  for (const e of res.entries) {
+    const full = path ? path + "/" + e.name : e.name;
+    const li = document.createElement("li");
+    li.innerHTML = '<div class="name"></div><div class="meta"><span class="st"></span><span class="right"></span></div>';
+    li.querySelector(".name").textContent = (e.dir ? "📁 " : "") + e.name;
+    if (e.dir) {
+      li.className = "dir";
+      li.querySelector(".st").textContent = "Folder";
+      li.onclick = () => showRemote(full);
+    } else {
+      li.querySelector(".st").textContent = human(e.size);
+      const a = document.createElement("a");
+      a.className = "dl"; a.textContent = "Download"; a.download = e.name;
+      a.href = "/api/download?" + new URLSearchParams({ k: KEY, path: full });
+      li.querySelector(".right").appendChild(a);
+    }
+    list.appendChild(li);
+  }
+}
+
+function setTab(get) {
+  $("tab-send").classList.toggle("on", !get);
+  $("tab-get").classList.toggle("on", get);
+  $("send-view").hidden = get;
+  $("actions").hidden = get;
+  $("get-view").hidden = !get;
+  if (get) showRemote(remotePath);
+}
+$("tab-send").onclick = () => setTab(false);
+$("tab-get").onclick = () => setTab(true);
 
 if (!KEY) $("err").innerHTML = '<div class="error">No access key in the link. Open the exact link printed by ferry on your PC.</div>';
 </script>

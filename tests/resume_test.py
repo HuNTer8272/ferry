@@ -130,6 +130,42 @@ def main():
     check(s == 200 and open(os.path.join(dest, ".ferry", "key")).read().strip() == key
           and os.path.exists(os.path.join(dest, "_.ferry", "key")), "files can't land in .ferry/")
 
+    # --- restore: PC -> phone ---
+    blob = os.urandom(300_000)
+    os.makedirs(os.path.join(dest, "restore"))
+    with open(os.path.join(dest, "restore", "data.bin"), "wb") as f:
+        f.write(blob)
+
+    s, b = call("GET", "/api/files", {"k": key, "path": ""})
+    names = [e["name"] for e in json.loads(b)["entries"]]
+    check(s == 200 and "restore" in names and ".ferry" not in names, f"phone can list the PC folder: {names}")
+    s, b = call("GET", "/api/files", {"k": key, "path": "restore"})
+    entry = json.loads(b)["entries"][0]
+    check(entry["name"] == "data.bin" and entry["size"] == len(blob) and not entry["dir"], "folder listing has sizes")
+
+    def download(path, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+        c.request("GET", "/api/download?" + urllib.parse.urlencode({"k": key, "path": path}), headers=headers or {})
+        r = c.getresponse()
+        return r.status, dict(r.getheaders()), r.read()
+
+    s, h, body = download("restore/data.bin")
+    check(s == 200 and body == blob and h.get("Accept-Ranges") == "bytes", "full download is byte-identical")
+    s, h2, body = download("restore/data.bin", {"Range": "bytes=100000-"})
+    check(s == 206 and body == blob[100000:] and h2.get("Content-Range") == f"bytes 100000-{len(blob) - 1}/{len(blob)}",
+          "interrupted download resumes from the middle (206)")
+    s, _, body = download("restore/data.bin", {"Range": "bytes=100000-", "If-Range": h["ETag"]})
+    check(s == 206 and body == blob[100000:], "resume with matching If-Range")
+    s, _, body = download("restore/data.bin", {"Range": "bytes=100000-", "If-Range": '"changed"'})
+    check(s == 200 and body == blob, "file changed since: whole file is sent again")
+    s, _, _ = download("restore/data.bin", {"Range": f"bytes={len(blob)}-"})
+    check(s == 416, "range past the end is rejected (416)")
+    bad = [download(p)[0] for p in ("../outside.txt", ".ferry/key", "restore/../../x", "restore")]
+    check(bad == [404, 404, 404, 400], f"downloads can't escape the folder or read .ferry: {bad}")
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+    c.request("GET", "/api/download?" + urllib.parse.urlencode({"k": "wrong", "path": "restore/data.bin"}))
+    check(c.getresponse().status == 403, "downloads need the key")
+
     # Fill every connection slot with idle sockets: the next one gets 503.
     idle = [socket.create_connection(("127.0.0.1", PORT)) for _ in range(32)]
     time.sleep(0.3)

@@ -103,23 +103,40 @@ pub fn read_request(
 }
 
 pub fn respond(mut stream: &TcpStream, status: u16, content_type: &str, body: &[u8]) -> io::Result<()> {
+    respond_head(stream, status, content_type, body.len() as u64, &[])?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+/// Send only the status line and headers; the caller writes `len` body
+/// bytes afterwards (used to stream big files without loading them).
+pub fn respond_head(
+    mut stream: &TcpStream,
+    status: u16,
+    content_type: &str,
+    len: u64,
+    extra: &[(&str, String)],
+) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
+        206 => "Partial Content",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
         413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
         422 => "Unprocessable Entity",
         503 => "Service Unavailable",
         507 => "Insufficient Storage",
         _ => "Internal Server Error",
     };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\n\
+         Cache-Control: no-store\r\nConnection: close\r\n"
     );
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
+    for (name, value) in extra {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())
 }

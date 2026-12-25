@@ -6,6 +6,7 @@
 
 mod http;
 mod qr;
+mod restore;
 mod startup;
 mod transfer;
 mod util;
@@ -34,11 +35,12 @@ const WRONG_KEY_DELAY: Duration = Duration::from_secs(1);
 const STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);
 
 const USAGE: &str = "\
-Usage: ferry [--dir <folder>] [--port <port>] [--no-qr]
+Usage: ferry [--dir <folder>] [--share <folder>] [--port <port>] [--no-qr]
        ferry install [same options]   start ferry by itself whenever you log in
        ferry uninstall                stop starting it at login
 
   --dir    where received files are saved   (default: ./ferry-received)
+  --share  folder the phone can download from (default: the --dir folder)
   --port   port to listen on                 (default: 8787)
   --no-qr  don't print the QR code of the link";
 
@@ -51,12 +53,21 @@ enum Mode {
 struct Config {
     mode: Mode,
     dir: PathBuf,
+    share: Option<PathBuf>,
     port: u16,
     qr: bool,
 }
 
+/// Everything the connection threads share, behind one `Arc`.
+struct App {
+    store: Store,
+    share: restore::Share,
+    token: String,
+}
+
 fn parse_args() -> Result<Config, String> {
-    let mut cfg = Config { mode: Mode::Run, dir: PathBuf::from("ferry-received"), port: 8787, qr: true };
+    let mut cfg =
+        Config { mode: Mode::Run, dir: PathBuf::from("ferry-received"), share: None, port: 8787, qr: true };
     // `peekable` lets us look at the first argument without consuming it.
     let mut args = std::env::args().skip(1).peekable();
     match args.peek().map(String::as_str) {
@@ -70,6 +81,7 @@ fn parse_args() -> Result<Config, String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dir" | "-d" => cfg.dir = args.next().ok_or("--dir needs a value")?.into(),
+            "--share" | "-s" => cfg.share = Some(args.next().ok_or("--share needs a value")?.into()),
             "--port" | "-p" => {
                 cfg.port = args.next().ok_or("--port needs a value")?.parse().map_err(|_| "bad port")?
             }
@@ -103,7 +115,7 @@ fn main() {
     }
 
     let store = match std::fs::create_dir_all(&cfg.dir).and_then(|_| Store::open(cfg.dir.clone())) {
-        Ok(s) => Arc::new(s),
+        Ok(s) => s,
         Err(e) => {
             eprintln!("error: can't use folder {}: {e}", cfg.dir.display());
             std::process::exit(1);
@@ -115,20 +127,29 @@ fn main() {
         Err(e) => eprintln!("warning: cleanup of .ferry failed: {e}"),
     }
     // Key is kept in .ferry/key so the phone's link still works after a restart.
-    let token: Arc<str> = match load_or_create_token(&cfg.dir) {
-        Ok(t) => t.into(),
+    let token = match load_or_create_token(&cfg.dir) {
+        Ok(t) => t,
         Err(e) => {
             eprintln!("error: can't create the access key: {e}");
             std::process::exit(1);
         }
     };
+    let share_dir = cfg.share.as_deref().unwrap_or(&cfg.dir);
+    let share = match restore::Share::open(share_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: can't share folder {}: {e}", share_dir.display());
+            std::process::exit(1);
+        }
+    };
 
     let dir = absolute_display(&cfg.dir);
+    let shared = absolute_display(share.root());
     let ip = util::lan_ip();
     let link = format!("http://{}:{}/?k={token}", ip.as_deref().unwrap_or("<your-pc-ip>"), cfg.port);
 
     if let Mode::Install = cfg.mode {
-        install_at_login(&cfg, &dir);
+        install_at_login(&cfg, &dir, cfg.share.as_ref().map(|_| shared.as_str()));
         print_link(&link, cfg.qr && ip.is_some());
         return;
     }
@@ -140,10 +161,12 @@ fn main() {
 
     println!("ferry is running.");
     println!("  Saving to : {dir}");
+    println!("  Sharing   : {shared}  (the phone can download from here)");
     // Only with a real IP: a QR code of "<your-pc-ip>" would be useless.
     print_link(&link, cfg.qr && ip.is_some());
     println!("Press Ctrl+C to stop. Unfinished transfers resume next time.");
 
+    let app = Arc::new(App { store, share, token });
     let active = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
         let stream = match conn {
@@ -160,12 +183,11 @@ fn main() {
             let _ = http::respond(&stream, 503, TEXT, b"busy, try again");
             continue;
         };
-        let store = Arc::clone(&store);
-        let token = Arc::clone(&token);
+        let app = Arc::clone(&app);
         // One thread per connection: simple, and fine for one phone.
         thread::spawn(move || {
             let _guard = guard; // released when this thread finishes
-            handle(stream, &store, &token)
+            handle(stream, &app)
         });
     }
 }
@@ -211,7 +233,7 @@ fn print_link(link: &str, with_qr: bool) {
 }
 
 /// `ferry install`: start at login with the same folder and port.
-fn install_at_login(cfg: &Config, dir: &str) {
+fn install_at_login(cfg: &Config, dir: &str, share: Option<&str>) {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -220,6 +242,9 @@ fn install_at_login(cfg: &Config, dir: &str) {
         }
     };
     let mut args = vec!["--dir".to_string(), dir.to_string(), "--port".to_string(), cfg.port.to_string()];
+    if let Some(share) = share {
+        args.extend(["--share".to_string(), share.to_string()]);
+    }
     // On Linux/macOS the output goes to a log, where a QR code is just noise.
     // On Windows it's a (minimised) console window you can open to scan it.
     if !cfg.qr || !cfg!(windows) {
@@ -255,7 +280,22 @@ fn key_ok(req: &http::Request, token: &str) -> bool {
     req.query.get("k").is_some_and(|k| util::ct_eq(k.as_bytes(), token.as_bytes()))
 }
 
-fn handle(stream: TcpStream, store: &Store, token: &str) {
+/// What a request gets back: a small in-memory body, or a file streamed
+/// straight from disk (downloads can be gigabytes).
+enum Reply {
+    Data(u16, &'static str, Vec<u8>),
+    File { status: u16, headers: Vec<(&'static str, String)>, file: std::fs::File, start: u64, len: u64 },
+}
+
+/// `From` lets the many `(status, type, body)` returns turn into a `Reply`
+/// with `.into()`, or automatically where a `Reply` is expected.
+impl From<(u16, &'static str, Vec<u8>)> for Reply {
+    fn from((status, ctype, body): (u16, &'static str, Vec<u8>)) -> Self {
+        Reply::Data(status, ctype, body)
+    }
+}
+
+fn handle(stream: TcpStream, app: &App) {
     // If the phone vanishes mid-response, don't keep this thread forever.
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
 
@@ -263,34 +303,115 @@ fn handle(stream: TcpStream, store: &Store, token: &str) {
     // reading means a stranger on the Wi-Fi can't make us allocate 4 MB per
     // connection without knowing the key.
     let body_limit = |req: &http::Request| {
-        if req.method == "PUT" && req.path == "/api/chunk" && key_ok(req, token) {
+        if req.method == "PUT" && req.path == "/api/chunk" && key_ok(req, &app.token) {
             transfer::CHUNK_SIZE as usize
         } else {
             0
         }
     };
-    let (status, ctype, body) = match http::read_request(&stream, body_limit) {
-        Ok(Some(req)) => route(&req, store, token),
+    let reply = match http::read_request(&stream, body_limit) {
+        Ok(Some(req)) => route(&req, app),
         Ok(None) => return,
-        Err(e) => (400, TEXT, e.into_bytes()),
+        Err(e) => (400, TEXT, e.into_bytes()).into(),
     };
-    let _ = http::respond(&stream, status, ctype, &body);
+    match reply {
+        Reply::Data(status, ctype, body) => {
+            let _ = http::respond(&stream, status, ctype, &body);
+        }
+        Reply::File { status, headers, file, start, len } => {
+            let _ = send_file(&stream, status, &headers, file, start, len);
+        }
+    }
 }
 
-fn route(req: &http::Request, store: &Store, token: &str) -> (u16, &'static str, Vec<u8>) {
+fn send_file(
+    stream: &TcpStream,
+    status: u16,
+    headers: &[(&'static str, String)],
+    mut file: std::fs::File,
+    start: u64,
+    len: u64,
+) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    http::respond_head(stream, status, "application/octet-stream", len, headers)?;
+    file.seek(SeekFrom::Start(start))?;
+    // `take` limits the reader to `len` bytes; `io::copy` streams them through
+    // a small buffer, so even a 10 GB video never sits in memory.
+    let mut out = stream;
+    std::io::copy(&mut file.take(len), &mut out)?;
+    Ok(())
+}
+
+fn route(req: &http::Request, app: &App) -> Reply {
     if req.method == "GET" && req.path == "/" {
-        return (200, "text/html; charset=utf-8", PAGE.as_bytes().to_vec());
+        return (200, "text/html; charset=utf-8", PAGE.as_bytes().to_vec()).into();
     }
     if !req.path.starts_with("/api/") {
-        return (404, TEXT, b"not found".to_vec());
+        return (404, TEXT, b"not found".to_vec()).into();
     }
-    if !key_ok(req, token) {
+    if !key_ok(req, &app.token) {
         thread::sleep(WRONG_KEY_DELAY);
-        return (403, TEXT, b"wrong or missing key - open the exact link ferry printed".to_vec());
+        return (403, TEXT, b"wrong or missing key - open the exact link ferry printed".to_vec()).into();
     }
     if req.body_too_large {
-        return (413, TEXT, b"request body too large".to_vec());
+        return (413, TEXT, b"request body too large".to_vec()).into();
     }
+    let path = req.query.get("path").map_or("", String::as_str);
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/files") => match app.share.list_json(path) {
+            Ok(json) => (200, JSON, json.into_bytes()).into(),
+            Err(e) => share_error(e).into(),
+        },
+        ("GET", "/api/download") => download(req, &app.share, path),
+        _ => transfer_route(req, &app.store).into(),
+    }
+}
+
+fn share_error(e: restore::Error) -> (u16, &'static str, Vec<u8>) {
+    match e {
+        restore::Error::NotFound => (404, TEXT, b"not found".to_vec()),
+        restore::Error::NotAFolder => (400, TEXT, b"not a folder".to_vec()),
+        restore::Error::NotAFile => (400, TEXT, b"not a file".to_vec()),
+        restore::Error::Io(e) => (500, TEXT, format!("can't read it: {e}").into_bytes()),
+    }
+}
+
+/// Send a file, or the part of it the browser asks for when resuming.
+fn download(req: &http::Request, share: &restore::Share, path: &str) -> Reply {
+    let d = match share.download(path) {
+        Ok(d) => d,
+        Err(e) => return share_error(e).into(),
+    };
+    let etag = restore::etag(d.size, d.modified);
+    let last_modified = restore::http_date(d.modified);
+    // If-Range: "resume only if it's still the same file", else send it all.
+    let unchanged = req.headers.get("if-range").is_none_or(|v| *v == etag || *v == last_modified);
+    let range = match unchanged {
+        true => restore::parse_range(req.headers.get("range").map(String::as_str), d.size),
+        false => restore::Range::Full,
+    };
+    let mut headers = vec![
+        ("Accept-Ranges", "bytes".to_string()),
+        ("ETag", etag),
+        ("Last-Modified", last_modified),
+        ("Content-Disposition", restore::content_disposition(&d.name)),
+    ];
+    let (status, start, len) = match range {
+        restore::Range::Full => (200, 0, d.size),
+        restore::Range::Part(a, b) => {
+            headers.push(("Content-Range", format!("bytes {a}-{b}/{}", d.size)));
+            (206, a, b - a + 1)
+        }
+        restore::Range::Unsatisfiable => {
+            headers.push(("Content-Range", format!("bytes */{}", d.size)));
+            (416, 0, 0) // headers only
+        }
+    };
+    Reply::File { status, headers, file: d.file, start, len }
+}
+
+/// Phone -> PC: status checks and chunk uploads.
+fn transfer_route(req: &http::Request, store: &Store) -> (u16, &'static str, Vec<u8>) {
     let key = match file_key(req) {
         Ok(k) => k,
         Err(e) => return (400, TEXT, e.into_bytes()),

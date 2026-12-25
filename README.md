@@ -36,6 +36,16 @@ written, and the phone only ever sends the chunks that are missing, similar to h
 
 **Windows:** allow `ferry.exe` through the firewall on *Private networks* the first time.
 
+### Get files back (PC → phone)
+Tap **Get from PC** on the phone to browse the folder and download files. By default that's the
+folder ferry saves into; pick another with `--share "D:\Music"`. Downloads resume after an
+interruption (HTTP range requests), and nothing outside the shared folder can be reached.
+
+### Start with the PC
+`ferry install --dir "D:\PhoneBackup"` makes ferry start by itself whenever you log in (a Run
+entry on Windows, a systemd user service on Linux, a LaunchAgent on macOS; no admin rights).
+`ferry uninstall` undoes it.
+
 ### If something interrupts it
 - **PC turns off or Wi-Fi drops:** leave the page open. It shows "waiting to reconnect" and
   continues on its own once ferry is running again.
@@ -69,6 +79,8 @@ written, and the phone only ever sends the chunks that are missing, similar to h
 | `src/http.rs` | Parsing a protocol with `BufRead`, error handling with `Result` and `?` |
 | `src/transfer.rs` | Structs/enums, `Arc<Mutex<_>>` shared state, file I/O, `From` for errors |
 | `src/main.rs` | CLI args, `TcpListener`, threads, routing with `match` |
+| `src/restore.rs` | PC → phone downloads: safe path checks, HTTP ranges, dates by hand |
+| `src/startup.rs` | `#[cfg]` per operating system, running other programs with `Command` |
 | `src/qr.rs` | A QR code encoder from scratch: bit packing, Reed–Solomon over GF(256), masks |
 | `static/index.html` | Phone UI: chunking with `Blob.slice`, parallel workers, retry/backoff |
 
