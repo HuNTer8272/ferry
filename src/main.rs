@@ -5,6 +5,7 @@
 //! Wi-Fi drops, the phone keeps retrying and continues where it left off.
 
 mod http;
+mod qr;
 mod transfer;
 mod util;
 
@@ -32,18 +33,20 @@ const WRONG_KEY_DELAY: Duration = Duration::from_secs(1);
 const STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);
 
 const USAGE: &str = "\
-Usage: ferry [--dir <folder>] [--port <port>]
+Usage: ferry [--dir <folder>] [--port <port>] [--no-qr]
 
-  --dir   where received files are saved   (default: ./ferry-received)
-  --port  port to listen on                 (default: 8787)";
+  --dir    where received files are saved   (default: ./ferry-received)
+  --port   port to listen on                 (default: 8787)
+  --no-qr  don't print the QR code of the link";
 
 struct Config {
     dir: PathBuf,
     port: u16,
+    qr: bool,
 }
 
 fn parse_args() -> Result<Config, String> {
-    let mut cfg = Config { dir: PathBuf::from("ferry-received"), port: 8787 };
+    let mut cfg = Config { dir: PathBuf::from("ferry-received"), port: 8787, qr: true };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -51,6 +54,7 @@ fn parse_args() -> Result<Config, String> {
             "--port" | "-p" => {
                 cfg.port = args.next().ok_or("--port needs a value")?.parse().map_err(|_| "bad port")?
             }
+            "--no-qr" => cfg.qr = false,
             "--help" | "-h" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -93,11 +97,25 @@ fn main() {
         std::process::exit(1);
     });
 
-    let ip = util::lan_ip().unwrap_or_else(|| "<your-pc-ip>".into());
+    let ip = util::lan_ip();
+    let link = format!("http://{}:{}/?k={token}", ip.as_deref().unwrap_or("<your-pc-ip>"), cfg.port);
     let dir = std::fs::canonicalize(&cfg.dir).unwrap_or(cfg.dir.clone());
+    // On Windows `canonicalize` returns the long-path form `\\?\C:\...`;
+    // show the normal one.
+    let dir = dir.display().to_string();
+    let dir = dir.strip_prefix(r"\\?\").unwrap_or(&dir);
     println!("ferry is running.");
-    println!("  Saving to : {}", dir.display());
-    println!("  On your phone (same Wi-Fi), open:\n\n      http://{ip}:{}/?k={token}\n", cfg.port);
+    println!("  Saving to : {dir}");
+    println!("  On your phone (same Wi-Fi), open:\n\n      {link}\n");
+    // Only with a real IP: a QR code of "<your-pc-ip>" would be useless.
+    if cfg.qr && ip.is_some() {
+        match qr::QrCode::encode(link.as_bytes()) {
+            Some(code) if util::enable_ansi_colors() => {
+                println!("  or scan this with your phone's camera:\n\n{}", code.to_terminal());
+            }
+            _ => {}
+        }
+    }
     println!("Press Ctrl+C to stop. Unfinished transfers resume next time.");
 
     let active = Arc::new(AtomicUsize::new(0));

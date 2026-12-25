@@ -30,8 +30,9 @@ written, and the phone only ever sends the chunks that are missing, similar to h
    cargo run --release -- --dir "D:\PhoneBackup"
    ```
    (or `./target/release/ferry --dir ~/PhoneBackup --port 8787`)
-3. It prints a link like `http://192.168.1.5:8787/?k=abc23xyz`. Open it on your phone
-   (same Wi-Fi), tap **＋ Files** or **＋ Folder**, then **Send**.
+3. It prints a link like `http://192.168.1.5:8787/?k=abc23xyz2mnp` and a QR code of it.
+   Scan the QR code with your phone's camera (or type the link; same Wi-Fi), tap
+   **＋ Files** or **＋ Folder**, then **Send**. Use `--no-qr` to hide the QR code.
 
 **Windows:** allow `ferry.exe` through the firewall on *Private networks* the first time.
 
@@ -68,6 +69,7 @@ written, and the phone only ever sends the chunks that are missing, similar to h
 | `src/http.rs` | Parsing a protocol with `BufRead`, error handling with `Result` and `?` |
 | `src/transfer.rs` | Structs/enums, `Arc<Mutex<_>>` shared state, file I/O, `From` for errors |
 | `src/main.rs` | CLI args, `TcpListener`, threads, routing with `match` |
+| `src/qr.rs` | A QR code encoder from scratch: bit packing, Reed–Solomon over GF(256), masks |
 | `static/index.html` | Phone UI: chunking with `Blob.slice`, parallel workers, retry/backoff |
 
 ## Tests

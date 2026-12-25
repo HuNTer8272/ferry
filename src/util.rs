@@ -150,6 +150,40 @@ pub fn unique_path(path: &Path) -> PathBuf {
         .expect("infinite iterator")
 }
 
+// ---------------------------------------------------------------- Terminal
+/// Make sure the terminal understands ANSI colour codes (the QR code needs
+/// black on white). Unix terminals always do.
+#[cfg(not(windows))]
+pub fn enable_ansi_colors() -> bool {
+    true
+}
+
+/// Windows consoles only process ANSI codes once a program switches it on
+/// with `SetConsoleMode` (Windows Terminal does it by default, the classic
+/// console doesn't). More FFI into kernel32, like `os_random` above.
+#[cfg(windows)]
+pub fn enable_ansi_colors() -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn GetConsoleMode(console: *mut c_void, mode: *mut u32) -> i32;
+        fn SetConsoleMode(console: *mut c_void, mode: u32) -> i32;
+    }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+    // SAFETY: plain Win32 calls with a handle Windows gave us and a pointer
+    // to a local variable; each failure is reported through the return value.
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let mut mode = 0u32;
+        if out.is_null() || GetConsoleMode(out, &mut mode) == 0 {
+            return true; // not a console (e.g. redirected to a file): print as is
+        }
+        SetConsoleMode(out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0
+    }
+}
+
 // ---------------------------------------------------------------- Misc
 /// Find this PC's LAN IP. Connecting a UDP socket sends no packets; it just
 /// makes the OS pick the outgoing interface, whose address we then read.
