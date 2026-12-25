@@ -259,6 +259,31 @@ pub fn is_strong_token(t: &str) -> bool {
     t.len() >= TOKEN_LEN && t.bytes().all(|b| TOKEN_ALPHABET.contains(&b))
 }
 
+/// Write a secret (like the access key) so only your user account can read it.
+///
+/// On Linux/macOS a new file is normally readable by everyone on the machine
+/// (mode 0644); `mode(0o600)` makes it owner-only. `set_permissions` also
+/// fixes a file an older ferry created with the wide mode. On Windows, files
+/// in your user folder are already private to you by default.
+pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        // `OpenOptionsExt` is a trait that adds the Unix-only `.mode()`
+        // method to `OpenOptions`; it's only in scope inside this block.
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f =
+            std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(data)?;
+        f.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, data)
+    }
+}
+
 /// Compare two byte strings in a time that doesn't depend on where they first
 /// differ. A normal `==` stops at the first wrong byte, so an attacker could
 /// in theory measure response times to guess the key one character at a time.
@@ -352,6 +377,19 @@ mod tests {
         assert!(!ct_eq(b"secret", b"secreT"));
         assert!(!ct_eq(b"secret", b"secrets"));
         assert!(!ct_eq(b"", b"x"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("ferry-test-key-{}", std::process::id()));
+        std::fs::write(&path, "old").unwrap(); // created with the default, wider mode
+        write_private(&path, b"secret").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(std::fs::read(&path).unwrap(), b"secret");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

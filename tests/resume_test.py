@@ -11,8 +11,8 @@ PORT = 18787
 CHUNK = 4 * 1024 * 1024
 
 
-def start(dest):
-    p = subprocess.Popen([BIN, "--dir", dest, "--port", str(PORT)], stdout=subprocess.PIPE, text=True)
+def start(dest, *extra):
+    p = subprocess.Popen([BIN, "--dir", dest, "--port", str(PORT), *extra], stdout=subprocess.PIPE, text=True)
     atexit.register(p.kill)  # never leave a server holding the port, even if the test crashes
     for _ in range(50):
         try:
@@ -180,6 +180,33 @@ def main():
     time.sleep(0.5)
     s2, _ = call("GET", "/api/status", {**meta, "k": key})
     check(s == 503 and s2 == 200, f"connection limit: busy -> {s}, after closing -> {s2}")
+
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+    c.request("GET", "/")
+    h = c.getresponse().headers
+    check(h.get("X-Content-Type-Options") == "nosniff" and h.get("Referrer-Policy") == "no-referrer"
+          and "frame-ancestors 'none'" in (h.get("Content-Security-Policy") or ""),
+          "page is sent with security headers")
+    if os.name != "nt":
+        mode = os.stat(os.path.join(dest, ".ferry", "key")).st_mode & 0o777
+        check(mode == 0o600, f"key file is readable only by its owner: {oct(mode)}")
+
+    # `ferry new-key`: the old link stops working after a restart.
+    p.kill(); p.wait()
+    subprocess.run([BIN, "new-key", "--dir", dest, "--no-qr"], check=True, stdout=subprocess.DEVNULL)
+    p, key3 = start(dest)
+    s_old, _ = call("GET", "/api/status", {**meta, "k": key})
+    s_new, _ = call("GET", "/api/status", {**meta, "k": key3})
+    check(key3 != key and s_old == 403 and s_new == 200, f"new-key: old key -> {s_old}, new key -> {s_new}")
+
+    # --no-share: the phone can still send, but can't browse or download.
+    p.kill(); p.wait()
+    p, _ = start(dest, "--no-share")
+    s1, b1 = call("GET", "/api/files", {"k": key3, "path": ""})
+    s2, _ = call("GET", "/api/download", {"k": key3, "path": "restore/data.bin"})
+    s3, _ = call("GET", "/api/status", {**meta, "k": key3})
+    check(s1 == 403 and s2 == 403 and b"--no-share" in b1 and s3 == 200,
+          f"--no-share: list -> {s1}, download -> {s2}, sending still works -> {s3}")
 
     p.kill()
     print(f"\nAll {ok} checks passed.")

@@ -108,6 +108,22 @@ pub fn respond(mut stream: &TcpStream, status: u16, content_type: &str, body: &[
     stream.flush()
 }
 
+/// Sent with every response. They tell the browser to lock the page down:
+/// - `nosniff`: never guess a different type than the one we sent (a
+///   downloaded `.html` stays a download, it can't run as a page).
+/// - `no-referrer`: never leak the link (with its `?k=` key) to other sites.
+/// - `X-Frame-Options` / `frame-ancestors`: no other site may embed the page
+///   in a hidden frame and trick you into clicking it.
+/// - The CSP allows only ferry's own page, its inline script and style, and
+///   requests back to this PC: no outside scripts, no sending data elsewhere.
+const SECURITY_HEADERS: &str = "\
+X-Content-Type-Options: nosniff\r\n\
+Referrer-Policy: no-referrer\r\n\
+X-Frame-Options: DENY\r\n\
+Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; \
+style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; \
+frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n";
+
 /// Send only the status line and headers; the caller writes `len` body
 /// bytes afterwards (used to stream big files without loading them).
 pub fn respond_head(
@@ -132,7 +148,7 @@ pub fn respond_head(
     };
     let mut head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\n"
+         Cache-Control: no-store\r\nConnection: close\r\n{SECURITY_HEADERS}"
     );
     for (name, value) in extra {
         head.push_str(&format!("{name}: {value}\r\n"));

@@ -19,6 +19,7 @@ written, and the phone only ever sends the chunks that are missing, similar to h
   ignored, never misread
 - Resists other devices on the network: no data is read before the key is checked, and
   connections are capped
+- Browser lock-down headers on every response (CSP, no framing, no referrer, `nosniff`)
 
 ## Run it
 
@@ -40,6 +41,13 @@ written, and the phone only ever sends the chunks that are missing, similar to h
 Tap **Get from PC** on the phone to browse the folder and download files. By default that's the
 folder ferry saves into; pick another with `--share "D:\Music"`. Downloads resume after an
 interruption (HTTP range requests), and nothing outside the shared folder can be reached.
+Start with `--no-share` if the phone should only be able to send.
+
+### New link
+The key in the link is saved in `.ferry/key` so the link keeps working after restarts. If the
+link leaked (a screenshot, a shared chat), run `ferry new-key --dir "D:\PhoneBackup"` and
+restart ferry: the old link stops working and a new one is printed. On Linux and macOS the key
+file is readable only by your user.
 
 ### Start with the PC
 `ferry install --dir "D:\PhoneBackup"` makes ferry start by itself whenever you log in (a Run
@@ -94,7 +102,8 @@ cargo build --release && python3 tests/resume_test.py   # end-to-end, kills the 
 The end-to-end test checks: wrong key rejected, bad checksum rejected, chunks out of order,
 **kill -9 of the server then resume**, duplicate chunks harmless, byte-identical output
 (SHA-256), modified time kept, re-send skipped, path traversal blocked, empty files, no body
-read before the key check, `.ferry/` protected, connection limit.
+read before the key check, `.ferry/` protected, connection limit, downloads (ranges, escapes),
+security headers, `new-key` invalidating the old link, `--no-share`.
 
 The unit tests recreate each crash state on disk (mid-rename, lost `.part`, torn log line).
 CI runs everything on Windows, Linux and macOS for every push. Pushing a tag like `v0.2.0`

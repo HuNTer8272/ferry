@@ -266,7 +266,8 @@ async function showRemote(path) {
   try { res = await api("GET", "/api/files?" + new URLSearchParams({ k: KEY, path })); setOnline(true); }
   catch (e) {
     if (!e.status) setOnline(false);
-    emptyRow(list, e.status === 403 ? "Wrong access key. Open the exact link printed by ferry."
+    // 403 is a wrong key or downloads turned off: the PC's message says which.
+    emptyRow(list, e.status === 403 ? e.message
                   : e.status ? "Couldn't open this folder: " + e.message : "PC unreachable. Tap the tab to try again.");
     return;
   }

@@ -35,25 +35,29 @@ const WRONG_KEY_DELAY: Duration = Duration::from_secs(1);
 const STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);
 
 const USAGE: &str = "\
-Usage: ferry [--dir <folder>] [--share <folder>] [--port <port>] [--no-qr]
+Usage: ferry [--dir <folder>] [--share <folder> | --no-share] [--port <port>] [--no-qr]
        ferry install [same options]   start ferry by itself whenever you log in
        ferry uninstall                stop starting it at login
+       ferry new-key [--dir <folder>] make a new link; the old one stops working
 
-  --dir    where received files are saved   (default: ./ferry-received)
-  --share  folder the phone can download from (default: the --dir folder)
-  --port   port to listen on                 (default: 8787)
-  --no-qr  don't print the QR code of the link";
+  --dir       where received files are saved    (default: ./ferry-received)
+  --share     folder the phone can download from (default: the --dir folder)
+  --no-share  the phone can only send, not download anything
+  --port      port to listen on                  (default: 8787)
+  --no-qr     don't print the QR code of the link";
 
 enum Mode {
     Run,
     Install,
     Uninstall,
+    NewKey,
 }
 
 struct Config {
     mode: Mode,
     dir: PathBuf,
     share: Option<PathBuf>,
+    no_share: bool,
     port: u16,
     qr: bool,
 }
@@ -61,18 +65,26 @@ struct Config {
 /// Everything the connection threads share, behind one `Arc`.
 struct App {
     store: Store,
-    share: restore::Share,
+    /// `None` when started with `--no-share`: downloads are turned off.
+    share: Option<restore::Share>,
     token: String,
 }
 
 fn parse_args() -> Result<Config, String> {
-    let mut cfg =
-        Config { mode: Mode::Run, dir: PathBuf::from("ferry-received"), share: None, port: 8787, qr: true };
+    let mut cfg = Config {
+        mode: Mode::Run,
+        dir: PathBuf::from("ferry-received"),
+        share: None,
+        no_share: false,
+        port: 8787,
+        qr: true,
+    };
     // `peekable` lets us look at the first argument without consuming it.
     let mut args = std::env::args().skip(1).peekable();
     match args.peek().map(String::as_str) {
         Some("install") => cfg.mode = Mode::Install,
         Some("uninstall") => cfg.mode = Mode::Uninstall,
+        Some("new-key") => cfg.mode = Mode::NewKey,
         _ => {}
     }
     if !matches!(cfg.mode, Mode::Run) {
@@ -85,6 +97,7 @@ fn parse_args() -> Result<Config, String> {
             "--port" | "-p" => {
                 cfg.port = args.next().ok_or("--port needs a value")?.parse().map_err(|_| "bad port")?
             }
+            "--no-share" => cfg.no_share = true,
             "--no-qr" => cfg.qr = false,
             "--help" | "-h" => {
                 println!("{USAGE}");
@@ -92,6 +105,9 @@ fn parse_args() -> Result<Config, String> {
             }
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+    if cfg.no_share && cfg.share.is_some() {
+        return Err("--share and --no-share can't be used together".into());
     }
     Ok(cfg)
 }
@@ -111,6 +127,19 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        return;
+    }
+
+    if let Mode::NewKey = cfg.mode {
+        let made = std::fs::create_dir_all(cfg.dir.join(".ferry")).and_then(|_| new_token(&cfg.dir));
+        let token = made.unwrap_or_else(|e| {
+            eprintln!("error: can't make a new access key: {e}");
+            std::process::exit(1);
+        });
+        let ip = util::lan_ip();
+        println!("Made a new access key. The old link no longer works.");
+        print_link(&make_link(ip.as_deref(), cfg.port, &token), cfg.qr && ip.is_some());
+        println!("If ferry is running right now, close it and start it again so it uses the new key.");
         return;
     }
 
@@ -134,22 +163,27 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let share_dir = cfg.share.as_deref().unwrap_or(&cfg.dir);
-    let share = match restore::Share::open(share_dir) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: can't share folder {}: {e}", share_dir.display());
-            std::process::exit(1);
+    let share = if cfg.no_share {
+        None
+    } else {
+        let share_dir = cfg.share.as_deref().unwrap_or(&cfg.dir);
+        match restore::Share::open(share_dir) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("error: can't share folder {}: {e}", share_dir.display());
+                std::process::exit(1);
+            }
         }
     };
 
     let dir = absolute_display(&cfg.dir);
-    let shared = absolute_display(share.root());
+    let shared = share.as_ref().map(|s| absolute_display(s.root()));
     let ip = util::lan_ip();
-    let link = format!("http://{}:{}/?k={token}", ip.as_deref().unwrap_or("<your-pc-ip>"), cfg.port);
+    let link = make_link(ip.as_deref(), cfg.port, &token);
 
     if let Mode::Install = cfg.mode {
-        install_at_login(&cfg, &dir, cfg.share.as_ref().map(|_| shared.as_str()));
+        // Only pass --share on if it was given; otherwise it follows --dir.
+        install_at_login(&cfg, &dir, cfg.share.as_ref().and(shared.as_deref()));
         print_link(&link, cfg.qr && ip.is_some());
         return;
     }
@@ -161,7 +195,10 @@ fn main() {
 
     println!("ferry is running.");
     println!("  Saving to : {dir}");
-    println!("  Sharing   : {shared}  (the phone can download from here)");
+    match &shared {
+        Some(shared) => println!("  Sharing   : {shared}  (the phone can download from here)"),
+        None => println!("  Sharing   : off  (--no-share: the phone can only send)"),
+    }
     // Only with a real IP: a QR code of "<your-pc-ip>" would be useless.
     print_link(&link, cfg.qr && ip.is_some());
     println!("Press Ctrl+C to stop. Unfinished transfers resume next time.");
@@ -223,6 +260,10 @@ fn absolute_display(dir: &Path) -> String {
     full.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(full)
 }
 
+fn make_link(ip: Option<&str>, port: u16, token: &str) -> String {
+    format!("http://{}:{port}/?k={token}", ip.unwrap_or("<your-pc-ip>"))
+}
+
 fn print_link(link: &str, with_qr: bool) {
     println!("  On your phone (same Wi-Fi), open:\n\n      {link}\n");
     if with_qr && util::enable_ansi_colors() {
@@ -245,6 +286,9 @@ fn install_at_login(cfg: &Config, dir: &str, share: Option<&str>) {
     if let Some(share) = share {
         args.extend(["--share".to_string(), share.to_string()]);
     }
+    if cfg.no_share {
+        args.push("--no-share".into());
+    }
     // On Linux/macOS the output goes to a log, where a QR code is just noise.
     // On Windows it's a (minimised) console window you can open to scan it.
     if !cfg.qr || !cfg!(windows) {
@@ -264,15 +308,26 @@ fn load_or_create_token(dir: &Path) -> std::io::Result<String> {
     if let Ok(t) = std::fs::read_to_string(&path) {
         let t = t.trim();
         if util::is_strong_token(t) {
+            // Older versions left the key readable by every user on the PC.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            }
             return Ok(t.to_string());
         }
         // Keys from older versions were shorter and not cryptographically random.
         println!("note: replaced the old access key with a stronger one; use the new link below.");
     }
+    new_token(dir)
+}
+
+/// Make a fresh key and save it, replacing any old one.
+fn new_token(dir: &Path) -> std::io::Result<String> {
     let t = util::random_token()?;
     // If this failed silently, every restart would make a new key and break
     // the phone's link, so it's an error.
-    std::fs::write(&path, &t)?;
+    util::write_private(&dir.join(".ferry").join("key"), t.as_bytes())?;
     Ok(t)
 }
 
@@ -358,12 +413,24 @@ fn route(req: &http::Request, app: &App) -> Reply {
     }
     let path = req.query.get("path").map_or("", String::as_str);
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/api/files") => match app.share.list_json(path) {
-            Ok(json) => (200, JSON, json.into_bytes()).into(),
-            Err(e) => share_error(e).into(),
+        // `"a" | "b"` inside a pattern matches either string.
+        ("GET", "/api/files" | "/api/download") => match &app.share {
+            Some(share) => share_route(req, share, path),
+            None => (403, TEXT, b"downloads are turned off on this PC (ferry was started with --no-share)".to_vec())
+                .into(),
         },
-        ("GET", "/api/download") => download(req, &app.share, path),
         _ => transfer_route(req, &app.store).into(),
+    }
+}
+
+/// PC -> phone: folder listings and downloads.
+fn share_route(req: &http::Request, share: &restore::Share, path: &str) -> Reply {
+    if req.path == "/api/download" {
+        return download(req, share, path);
+    }
+    match share.list_json(path) {
+        Ok(json) => (200, JSON, json.into_bytes()).into(),
+        Err(e) => share_error(e).into(),
     }
 }
 
