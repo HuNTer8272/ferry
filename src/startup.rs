@@ -33,13 +33,15 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 /// Register ferry to start at login, and start it now. Returns a message.
 #[cfg(windows)]
 pub fn install(exe: &Path, args: &[String]) -> io::Result<String> {
-    use std::os::windows::process::CommandExt; // adds `creation_flags` to Command
-    let exe = exe.display().to_string();
-    let line = windows_run_command(&exe, args);
+    use std::os::windows::process::CommandExt; // adds `raw_arg` to Command
+    let cmd_args = windows_start_args(&exe.display().to_string(), args);
+    let line = format!("cmd.exe {cmd_args}");
     run(Command::new("reg").args(["add", RUN_KEY, "/v", "ferry", "/t", "REG_SZ", "/d", &line, "/f"]))?;
-    // Start it right away too, in a console window of its own.
-    const CREATE_NEW_CONSOLE: u32 = 0x10;
-    Command::new(&exe).args(args).creation_flags(CREATE_NEW_CONSOLE).spawn()?;
+    // Start it right away with the very same line Windows runs at login.
+    // `raw_arg` passes the text unchanged (no extra quoting by Rust). `start`
+    // gives ferry a console window of its own, as long as cmd's output isn't
+    // redirected (if it is, `start` hands that redirection on to ferry).
+    Command::new("cmd.exe").raw_arg(&cmd_args).status()?;
     Ok("ferry will now start (minimised) every time you log in to Windows.\n\
         It's also running now, in its own window."
         .into())
@@ -170,12 +172,13 @@ fn win_quote(arg: &str) -> String {
     out
 }
 
-/// The registry Run line: `start /min` opens ferry's window minimised, so
-/// it's out of the way at login but you can still open it to see the link.
+/// What follows `cmd.exe` in the registry Run line: `start /min` opens
+/// ferry's own window minimised, so it's out of the way at login but you can
+/// still open it to see the link.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn windows_run_command(exe: &str, args: &[String]) -> String {
+fn windows_start_args(exe: &str, args: &[String]) -> String {
     let args: Vec<String> = args.iter().map(|a| win_quote(a)).collect();
-    format!("cmd.exe /c start \"ferry\" /min {} {}", win_quote(exe), args.join(" "))
+    format!("/c start \"ferry\" /min {} {}", win_quote(exe), args.join(" "))
 }
 
 /// systemd expands `%` specifiers and `$VARIABLES` in ExecStart, so both are
@@ -260,8 +263,8 @@ mod tests {
         assert_eq!(win_quote(r#"a"b"#), r#""a\"b""#);
         assert_eq!(win_quote(r#"a\"b"#), r#""a\\\"b""#);
         assert_eq!(
-            windows_run_command(r"C:\x\ferry.exe", &args(&["--dir", r"D:\Phone Backup", "--port", "8787"])),
-            r#"cmd.exe /c start "ferry" /min "C:\x\ferry.exe" "--dir" "D:\Phone Backup" "--port" "8787""#
+            windows_start_args(r"C:\x\ferry.exe", &args(&["--dir", r"D:\Phone Backup", "--port", "8787"])),
+            r#"/c start "ferry" /min "C:\x\ferry.exe" "--dir" "D:\Phone Backup" "--port" "8787""#
         );
     }
 
