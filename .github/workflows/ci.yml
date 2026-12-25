@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unit tests
+        # A low open-file limit makes the file-handle leak test meaningful
+        # (Windows has no such limit to lower).
+        # Compile first, so the compiler itself isn't limited.
+        run: |
+          cargo test --no-run
+          if [ "$RUNNER_OS" != "Windows" ]; then ulimit -n 256; fi
+          cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: End-to-end resume test
+        run: python tests/resume_test.py

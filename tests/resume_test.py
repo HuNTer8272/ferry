@@ -3,7 +3,7 @@ and checks the transfer resumes and the final file is byte-identical.
 
 Run:  cargo build --release && python3 tests/resume_test.py
 """
-import hashlib, http.client, json, os, socket, subprocess, sys, tempfile, time, urllib.parse, zlib
+import atexit, hashlib, http.client, json, os, socket, subprocess, sys, tempfile, time, urllib.parse, zlib
 
 BIN = os.path.join(os.path.dirname(__file__), "..", "target", "release",
                    "ferry.exe" if os.name == "nt" else "ferry")
@@ -13,6 +13,7 @@ CHUNK = 4 * 1024 * 1024
 
 def start(dest):
     p = subprocess.Popen([BIN, "--dir", dest, "--port", str(PORT)], stdout=subprocess.PIPE, text=True)
+    atexit.register(p.kill)  # never leave a server holding the port, even if the test crashes
     for _ in range(50):
         try:
             http.client.HTTPConnection("127.0.0.1", PORT, timeout=1).request("GET", "/")

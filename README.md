@@ -13,11 +13,18 @@ written, and the phone only ever sends the chunks that are missing, similar to h
 - Sends whole folders, keeps folder structure and original modified dates
 - Skips files already on the PC, so re-running a backup only sends new files
 - An access key in the link stops others on the same Wi-Fi from sending to your PC
+  (12 characters from the OS's secure random generator; wrong guesses are slowed down)
 - Blocks path traversal (`../../`), so files can never land outside the chosen folder
+- Crash-safe at every step, including the final rename; a torn log line after a power cut is
+  ignored, never misread
+- Resists other devices on the network: no data is read before the key is checked, and
+  connections are capped
 
 ## Run it
 
-1. Install Rust from https://rustup.rs
+1. Download the binary for your PC from the
+   [Releases](https://github.com/HuNTer8272/ferry/releases) page, or build it yourself:
+   install Rust from https://rustup.rs, then
 2. On the PC:
    ```sh
    cargo run --release -- --dir "D:\PhoneBackup"
@@ -72,7 +79,12 @@ cargo build --release && python3 tests/resume_test.py   # end-to-end, kills the 
 
 The end-to-end test checks: wrong key rejected, bad checksum rejected, chunks out of order,
 **kill -9 of the server then resume**, duplicate chunks harmless, byte-identical output
-(SHA-256), modified time kept, re-send skipped, path traversal blocked, empty files.
+(SHA-256), modified time kept, re-send skipped, path traversal blocked, empty files, no body
+read before the key check, `.ferry/` protected, connection limit.
+
+The unit tests recreate each crash state on disk (mid-rename, lost `.part`, torn log line).
+CI runs everything on Windows, Linux and macOS for every push. Pushing a tag like `v0.2.0`
+builds release binaries for all three.
 
 ## Current limits
 - The phone tab has to stay open in the foreground. Browsers pause background tabs; fixing
