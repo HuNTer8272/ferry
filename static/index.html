@@ -104,7 +104,7 @@ async function api(method, url, body, headers) {
   const r = await fetch(url, { method, body, headers, cache: "no-store" });
   if (r.ok) return r.json();
   const err = new Error(await r.text() || ("HTTP " + r.status));
-  err.fatal = r.status === 400 || r.status === 403;  // 422 (checksum) and 5xx are retried
+  err.fatal = r.status === 400 || r.status === 403 || r.status === 413;  // 422 (checksum) and 5xx (incl. 503 busy) are retried
   err.status = r.status;
   throw err;
 }

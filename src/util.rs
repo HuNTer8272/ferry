@@ -2,7 +2,7 @@
 //! Writing them by hand is a good way to learn Rust basics.
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
+use std::io;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 
@@ -91,10 +91,18 @@ pub fn parse_query(q: &str) -> HashMap<String, String> {
 }
 
 // ---------------------------------------------------------------- Paths
+/// Names Windows treats as devices, with or without an extension: writing to
+/// `NUL.txt` would silently throw the data away, `CON` prints it.
+const WINDOWS_RESERVED: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 /// Turn an untrusted relative path from the phone into a safe one.
 /// Drops `..`, `.`, empty parts and absolute prefixes so nobody can write
 /// outside the destination folder (path traversal), and replaces characters
-/// Windows doesn't allow in file names.
+/// Windows doesn't allow in file names. Also keeps files out of ferry's own
+/// `.ferry/` state folder and away from Windows device names.
 pub fn sanitize_rel_path(raw: &str) -> PathBuf {
     let mut out = PathBuf::new();
     for part in raw.split(['/', '\\']) {
@@ -110,7 +118,15 @@ pub fn sanitize_rel_path(raw: &str) -> PathBuf {
             })
             .collect();
         let clean = clean.trim_end_matches(['.', ' ']).to_string();
-        if !clean.is_empty() {
+        if clean.is_empty() {
+            continue;
+        }
+        let stem = clean.split('.').next().unwrap_or("").trim_end();
+        let is_device = WINDOWS_RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem));
+        let is_state_dir = out.as_os_str().is_empty() && clean.eq_ignore_ascii_case(".ferry");
+        if is_device || is_state_dir {
+            out.push(format!("_{clean}"));
+        } else {
             out.push(clean);
         }
     }
@@ -143,27 +159,82 @@ pub fn lan_ip() -> Option<String> {
     Some(sock.local_addr().ok()?.ip().to_string())
 }
 
-/// Random-ish 8 char access key, so other people on the same Wi-Fi
-/// can't push files to your PC. (std has no CSPRNG; RandomState is seeded
-/// randomly by the OS, which is fine for a session pairing key.)
-pub fn random_token() -> String {
-    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
-    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-    h.write_u128(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
-    );
-    h.write_u32(std::process::id());
-    let mut x = h.finish();
-    (0..8)
-        .map(|_| {
-            let c = ALPHABET[(x % ALPHABET.len() as u64) as usize] as char;
-            x /= ALPHABET.len() as u64;
-            c
-        })
-        .collect()
+// ---------------------------------------------------------------- Access key
+/// No look-alike characters (0/o, 1/l/i), so the key is easy to type on a phone.
+const TOKEN_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+/// 12 characters from 31 = about 59 bits of randomness.
+pub const TOKEN_LEN: usize = 12;
+
+/// Fill `buf` with cryptographically secure random bytes from the OS.
+///
+/// std has no public CSPRNG, so we ask the OS directly. On Unix that is just
+/// reading the `/dev/urandom` file.
+#[cfg(unix)]
+pub fn os_random(buf: &mut [u8]) -> io::Result<()> {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")?.read_exact(buf)
+}
+
+/// Windows version: calls `BCryptGenRandom` from the system's bcrypt.dll.
+///
+/// This is FFI (foreign function interface): the `extern` block declares a C
+/// function so Rust can link to it. Rust can't check what foreign code does,
+/// so calling it is `unsafe`: we promise the pointer and length are valid.
+#[cfg(windows)]
+pub fn os_random(buf: &mut [u8]) -> io::Result<()> {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(alg: *mut std::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x2;
+    for part in buf.chunks_mut(u32::MAX as usize) {
+        // SAFETY: `part` is a valid, writable slice of exactly `part.len()`
+        // bytes, and a null algorithm handle is allowed with this flag.
+        let status = unsafe {
+            BCryptGenRandom(std::ptr::null_mut(), part.as_mut_ptr(), part.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+        };
+        if status != 0 {
+            return Err(io::Error::other(format!("BCryptGenRandom failed: {status:#x}")));
+        }
+    }
+    Ok(())
+}
+
+/// Random access key, so other people on the same Wi-Fi can't push files to
+/// your PC.
+pub fn random_token() -> io::Result<String> {
+    let n = TOKEN_ALPHABET.len();
+    // `byte % 31` alone would make some characters more likely (256 isn't a
+    // multiple of 31). Throwing away bytes >= 248 (= 8 * 31) keeps it uniform.
+    let limit = (256 / n * n) as u8;
+    let mut out = String::with_capacity(TOKEN_LEN);
+    let mut buf = [0u8; 32];
+    while out.len() < TOKEN_LEN {
+        os_random(&mut buf)?;
+        for &b in buf.iter().filter(|&&b| b < limit) {
+            if out.len() < TOKEN_LEN {
+                out.push(TOKEN_ALPHABET[b as usize % n] as char);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// True for a key made by the current `random_token`.
+pub fn is_strong_token(t: &str) -> bool {
+    t.len() >= TOKEN_LEN && t.bytes().all(|b| TOKEN_ALPHABET.contains(&b))
+}
+
+/// Compare two byte strings in a time that doesn't depend on where they first
+/// differ. A normal `==` stops at the first wrong byte, so an attacker could
+/// in theory measure response times to guess the key one character at a time.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y));
+    // `black_box` stops the optimizer from turning this back into an early exit.
+    std::hint::black_box(diff) == 0
 }
 
 pub fn json_escape(s: &str) -> String {
@@ -218,6 +289,35 @@ mod tests {
         assert_eq!(sanitize_rel_path("C:\\a\\b.txt"), PathBuf::from("C_/a/b.txt"));
         assert_eq!(sanitize_rel_path(".."), PathBuf::from("file"));
         assert_eq!(sanitize_rel_path("DCIM/Camera/IMG 1.jpg"), PathBuf::from("DCIM/Camera/IMG 1.jpg"));
+    }
+
+    #[test]
+    fn sanitizing_protects_state_dir_and_device_names() {
+        assert_eq!(sanitize_rel_path(".ferry/key"), PathBuf::from("_.ferry/key"));
+        assert_eq!(sanitize_rel_path("../.FERRY/x.log"), PathBuf::from("_.FERRY/x.log"));
+        // Only the top level is ferry's; a nested ".ferry" folder is fine.
+        assert_eq!(sanitize_rel_path("a/.ferry/x"), PathBuf::from("a/.ferry/x"));
+        assert_eq!(sanitize_rel_path("NUL.txt"), PathBuf::from("_NUL.txt"));
+        assert_eq!(sanitize_rel_path("docs/com1"), PathBuf::from("docs/_com1"));
+        assert_eq!(sanitize_rel_path("CONSOLE.txt"), PathBuf::from("CONSOLE.txt"));
+    }
+
+    #[test]
+    fn tokens_are_random_and_well_formed() {
+        let a = random_token().unwrap();
+        let b = random_token().unwrap();
+        assert_eq!(a.len(), TOKEN_LEN);
+        assert!(is_strong_token(&a) && is_strong_token(&b));
+        assert_ne!(a, b);
+        assert!(!is_strong_token("abc23xyz"), "old 8-char keys get replaced");
+    }
+
+    #[test]
+    fn constant_time_eq() {
+        assert!(ct_eq(b"secret", b"secret"));
+        assert!(!ct_eq(b"secret", b"secreT"));
+        assert!(!ct_eq(b"secret", b"secrets"));
+        assert!(!ct_eq(b"", b"x"));
     }
 
     #[test]

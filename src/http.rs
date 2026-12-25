@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::time::{Duration, Instant};
 
 use crate::util::{parse_query, url_decode};
 
@@ -15,12 +16,32 @@ pub struct Request {
     /// Header names are lower-cased.
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
+    /// The client announced a bigger body than allowed, so it was never read.
+    pub body_too_large: bool,
 }
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// The whole header section must arrive within this time. A per-read timeout
+/// alone isn't enough: a client could send one byte every few seconds and
+/// hold a connection slot forever ("slowloris").
+const HEADER_DEADLINE: Duration = Duration::from_secs(10);
+/// Slow phone Wi-Fi can take a while for one 4 MB chunk.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Returns Ok(None) if the client connected and closed without sending anything.
-pub fn read_request(stream: &TcpStream, max_body: usize) -> Result<Option<Request>, String> {
+/// Reads one request. Returns Ok(None) if the client connected and closed
+/// without sending anything.
+///
+/// `body_limit` sees the request line and headers *before* any body is read,
+/// and returns how many body bytes to accept. `impl FnOnce(&Request) -> usize`
+/// means "any closure that takes a `&Request` and returns a size", so the
+/// caller decides (e.g. 0 unless the access key is right) without this module
+/// knowing about keys.
+pub fn read_request(
+    stream: &TcpStream,
+    body_limit: impl FnOnce(&Request) -> usize,
+) -> Result<Option<Request>, String> {
+    stream.set_read_timeout(Some(HEADER_DEADLINE)).map_err(|e| e.to_string())?;
+    let started = Instant::now();
     let mut reader = BufReader::new(stream);
     let mut header_bytes = 0usize;
 
@@ -30,6 +51,9 @@ pub fn read_request(stream: &TcpStream, max_body: usize) -> Result<Option<Reques
         header_bytes += n;
         if header_bytes > MAX_HEADER_BYTES {
             return Err("headers too large".into());
+        }
+        if started.elapsed() > HEADER_DEADLINE {
+            return Err("headers too slow".into());
         }
         Ok(line.trim_end_matches(['\r', '\n']).to_string())
     };
@@ -58,19 +82,24 @@ pub fn read_request(stream: &TcpStream, max_body: usize) -> Result<Option<Reques
         Some(v) => v.parse().map_err(|_| "bad content-length")?,
         None => 0,
     };
-    if len > max_body {
-        return Err(format!("body too large ({len} bytes)"));
-    }
-    let mut body = vec![0u8; len];
-    reader.read_exact(&mut body).map_err(|e| format!("reading body: {e}"))?;
-
-    Ok(Some(Request {
+    let mut req = Request {
         method,
         path: url_decode(raw_path),
         query: parse_query(raw_query),
         headers,
-        body,
-    }))
+        body: Vec::new(),
+        body_too_large: false,
+    };
+
+    if len > body_limit(&req) {
+        // Don't allocate or read anything; the caller answers and closes.
+        req.body_too_large = true;
+        return Ok(Some(req));
+    }
+    stream.set_read_timeout(Some(BODY_READ_TIMEOUT)).map_err(|e| e.to_string())?;
+    req.body = vec![0u8; len];
+    reader.read_exact(&mut req.body).map_err(|e| format!("reading body: {e}"))?;
+    Ok(Some(req))
 }
 
 pub fn respond(mut stream: &TcpStream, status: u16, content_type: &str, body: &[u8]) -> io::Result<()> {
@@ -79,7 +108,9 @@ pub fn respond(mut stream: &TcpStream, status: u16, content_type: &str, body: &[
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         422 => "Unprocessable Entity",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let head = format!(

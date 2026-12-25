@@ -9,7 +9,8 @@ mod transfer;
 mod util;
 
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -19,6 +20,14 @@ use transfer::{FileKey, Store};
 const PAGE: &str = include_str!("../static/index.html");
 const JSON: &str = "application/json";
 const TEXT: &str = "text/plain; charset=utf-8";
+
+/// The phone uses at most 6 connections at once (2 files x 3 chunks), so this
+/// leaves plenty of room while capping memory (each may hold a 4 MB chunk)
+/// and threads if someone else on the network floods the port.
+const MAX_CONNECTIONS: usize = 32;
+/// Every wrong key costs the sender this long, which makes guessing the key
+/// hopeless (at most MAX_CONNECTIONS guesses per second).
+const WRONG_KEY_DELAY: Duration = Duration::from_secs(1);
 
 const USAGE: &str = "\
 Usage: ferry [--dir <folder>] [--port <port>]
@@ -64,7 +73,13 @@ fn main() {
         }
     };
     // Key is kept in .ferry/key so the phone's link still works after a restart.
-    let token: Arc<str> = load_or_create_token(&cfg.dir).into();
+    let token: Arc<str> = match load_or_create_token(&cfg.dir) {
+        Ok(t) => t.into(),
+        Err(e) => {
+            eprintln!("error: can't create the access key: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let listener = TcpListener::bind(("0.0.0.0", cfg.port)).unwrap_or_else(|e| {
         eprintln!("error: can't listen on port {}: {e}", cfg.port);
@@ -78,39 +93,92 @@ fn main() {
     println!("  On your phone (same Wi-Fi), open:\n\n      http://{ip}:{}/?k={token}\n", cfg.port);
     println!("Press Ctrl+C to stop. Unfinished transfers resume next time.");
 
+    let active = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
-        match conn {
-            Ok(stream) => {
-                let store = Arc::clone(&store);
-                let token = Arc::clone(&token);
-                // One thread per connection: simple, and fine for one phone.
-                thread::spawn(move || handle(stream, &store, &token));
+        let stream = match conn {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("accept failed: {e}");
+                continue;
             }
-            Err(e) => eprintln!("accept failed: {e}"),
-        }
+        };
+        // `let ... else`: bind the value if the pattern matches, otherwise run
+        // the else block, which must leave the loop iteration (`continue`).
+        let Some(guard) = ConnGuard::acquire(&active) else {
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = http::respond(&stream, 503, TEXT, b"busy, try again");
+            continue;
+        };
+        let store = Arc::clone(&store);
+        let token = Arc::clone(&token);
+        // One thread per connection: simple, and fine for one phone.
+        thread::spawn(move || {
+            let _guard = guard; // released when this thread finishes
+            handle(stream, &store, &token)
+        });
     }
 }
 
-fn load_or_create_token(dir: &std::path::Path) -> String {
+/// Counts one open connection for as long as it lives.
+///
+/// `Drop` is Rust's destructor: it runs automatically when the guard goes out
+/// of scope, even if the thread panics, so the count can never leak.
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl ConnGuard {
+    fn acquire(active: &Arc<AtomicUsize>) -> Option<ConnGuard> {
+        // fetch_add returns the value *before* adding: an atomic
+        // "check and reserve" without a Mutex.
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            active.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(ConnGuard(Arc::clone(active)))
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn load_or_create_token(dir: &Path) -> std::io::Result<String> {
     let path = dir.join(".ferry").join("key");
     if let Ok(t) = std::fs::read_to_string(&path) {
-        let t = t.trim().to_string();
-        if !t.is_empty() {
-            return t;
+        let t = t.trim();
+        if util::is_strong_token(t) {
+            return Ok(t.to_string());
         }
+        // Keys from older versions were shorter and not cryptographically random.
+        println!("note: replaced the old access key with a stronger one; use the new link below.");
     }
-    let t = util::random_token();
-    let _ = std::fs::write(&path, &t);
-    t
+    let t = util::random_token()?;
+    // If this failed silently, every restart would make a new key and break
+    // the phone's link, so it's an error.
+    std::fs::write(&path, &t)?;
+    Ok(t)
+}
+
+fn key_ok(req: &http::Request, token: &str) -> bool {
+    req.query.get("k").is_some_and(|k| util::ct_eq(k.as_bytes(), token.as_bytes()))
 }
 
 fn handle(stream: TcpStream, store: &Store, token: &str) {
-    // If the phone vanishes mid-request, don't keep this thread forever.
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    // If the phone vanishes mid-response, don't keep this thread forever.
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
 
-    let max_body = transfer::CHUNK_SIZE as usize + 1024;
-    let (status, ctype, body) = match http::read_request(&stream, max_body) {
+    // Only an authorised chunk upload may send a body. Checking this before
+    // reading means a stranger on the Wi-Fi can't make us allocate 4 MB per
+    // connection without knowing the key.
+    let body_limit = |req: &http::Request| {
+        if req.method == "PUT" && req.path == "/api/chunk" && key_ok(req, token) {
+            transfer::CHUNK_SIZE as usize
+        } else {
+            0
+        }
+    };
+    let (status, ctype, body) = match http::read_request(&stream, body_limit) {
         Ok(Some(req)) => route(&req, store, token),
         Ok(None) => return,
         Err(e) => (400, TEXT, e.into_bytes()),
@@ -125,8 +193,12 @@ fn route(req: &http::Request, store: &Store, token: &str) -> (u16, &'static str,
     if !req.path.starts_with("/api/") {
         return (404, TEXT, b"not found".to_vec());
     }
-    if req.query.get("k").map(String::as_str) != Some(token) {
+    if !key_ok(req, token) {
+        thread::sleep(WRONG_KEY_DELAY);
         return (403, TEXT, b"wrong or missing key - open the exact link ferry printed".to_vec());
+    }
+    if req.body_too_large {
+        return (413, TEXT, b"request body too large".to_vec());
     }
     let key = match file_key(req) {
         Ok(k) => k,

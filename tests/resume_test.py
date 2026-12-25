@@ -3,7 +3,7 @@ and checks the transfer resumes and the final file is byte-identical.
 
 Run:  cargo build --release && python3 tests/resume_test.py
 """
-import hashlib, http.client, json, os, subprocess, sys, tempfile, time, urllib.parse, zlib
+import hashlib, http.client, json, os, socket, subprocess, sys, tempfile, time, urllib.parse, zlib
 
 BIN = os.path.join(os.path.dirname(__file__), "..", "target", "release",
                    "ferry.exe" if os.name == "nt" else "ferry")
@@ -103,6 +103,41 @@ def main():
     empty = {"path": "empty.txt", "size": 0, "mtime": 0, "k": key}
     s, b = call("GET", "/api/status", empty)
     check(json.loads(b)["complete"] and os.path.exists(os.path.join(dest, "empty.txt")), "empty files work")
+
+    check(len(key) == 12, "access key is 12 characters")
+
+    # Announce a 4 MB body with a wrong key but send none: the server must
+    # answer 403 right away instead of waiting to read (and allocate) it.
+    q = urllib.parse.urlencode({**meta, "k": "wrong", "chunk": 0})
+    with socket.create_connection(("127.0.0.1", PORT), timeout=5) as sock:
+        sock.sendall(f"PUT /api/chunk?{q} HTTP/1.1\r\nHost: x\r\nX-Crc32: 0\r\n"
+                     f"Content-Length: {CHUNK}\r\n\r\n".encode())
+        try:
+            first = sock.recv(64).decode(errors="replace")
+        except socket.timeout:
+            first = "(timed out)"
+    check(first.startswith("HTTP/1.1 403"), f"body isn't read before the key is checked: {first[:20]!r}")
+
+    s, _ = call("GET", "/api/status", {"path": ".ferry/key", "size": 3, "mtime": 0, "k": key})
+    s, _ = call("PUT", "/api/chunk", {"path": ".ferry/key", "size": 3, "mtime": 0, "k": key, "chunk": 0},
+                b"abc", {"X-Crc32": format(zlib.crc32(b"abc"), "x")})
+    check(s == 200 and open(os.path.join(dest, ".ferry", "key")).read().strip() == key
+          and os.path.exists(os.path.join(dest, "_.ferry", "key")), "files can't land in .ferry/")
+
+    # Fill every connection slot with idle sockets: the next one gets 503.
+    idle = [socket.create_connection(("127.0.0.1", PORT)) for _ in range(32)]
+    time.sleep(0.3)
+    try:
+        s, _ = call("GET", "/api/status", {**meta, "k": key})
+    except OSError:
+        # The server answers 503 and closes without reading the request, so the
+        # OS may reset the connection first. The phone retries either way.
+        s = 503
+    for c in idle:
+        c.close()
+    time.sleep(0.5)
+    s2, _ = call("GET", "/api/status", {**meta, "k": key})
+    check(s == 503 and s2 == 200, f"connection limit: busy -> {s}, after closing -> {s2}")
 
     p.kill()
     print(f"\nAll {ok} checks passed.")
