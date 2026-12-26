@@ -3,7 +3,7 @@ and checks the transfer resumes and the final file is byte-identical.
 
 Run:  cargo build --release && python3 tests/resume_test.py
 """
-import atexit, hashlib, http.client, json, os, socket, ssl, subprocess, sys, tempfile, time, urllib.parse, zlib
+import atexit, hashlib, http.client, io, json, os, socket, ssl, subprocess, sys, tempfile, time, urllib.parse, zipfile, zlib
 
 BIN = os.path.join(os.path.dirname(__file__), "..", "target", "release",
                    "ferry.exe" if os.name == "nt" else "ferry")
@@ -24,7 +24,8 @@ def connect(tls=True, timeout=10):
 
 
 def start(dest, *extra):
-    p = subprocess.Popen([BIN, "--dir", dest, "--port", str(PORT), *extra], stdout=subprocess.PIPE, text=True)
+    # --no-tray: a killed test server would leave a dead icon behind.
+    p = subprocess.Popen([BIN, "--dir", dest, "--port", str(PORT), "--no-tray", *extra], stdout=subprocess.PIPE, text=True)
     atexit.register(p.kill)  # never leave a server holding the port, even if the test crashes
     for _ in range(100):
         try:
@@ -194,6 +195,29 @@ def main():
     c = connect()
     c.request("GET", "/api/download?" + urllib.parse.urlencode({"k": "wrong", "path": "restore/data.bin"}))
     check(c.getresponse().status == 403, "downloads need the key")
+
+    # --- download all: a folder as one zip ---
+    os.makedirs(os.path.join(dest, "restore", "sub"))
+    with open(os.path.join(dest, "restore", "sub", "note.txt"), "wb") as f:
+        f.write(b"hi")
+
+    def zip_download(path, headers=None):
+        c = connect()
+        c.request("GET", "/api/zip?" + urllib.parse.urlencode({"k": key, "path": path}), headers=headers or {})
+        r = c.getresponse()
+        return r.status, dict(r.getheaders()), r.read()
+    s, h, z = zip_download("restore")
+    zf = zipfile.ZipFile(io.BytesIO(z))
+    check(s == 200 and int(h["Content-Length"]) == len(z) and zf.testzip() is None
+          and sorted(zf.namelist()) == ["data.bin", "sub/note.txt"] and zf.read("data.bin") == blob,
+          f"download all: the folder as a valid zip {sorted(zf.namelist())}")
+    half = len(z) // 2
+    s, _, part = zip_download("restore", {"Range": f"bytes={half}-", "If-Range": h["ETag"]})
+    check(s == 206 and part == z[half:], "an interrupted zip download resumes from the middle")
+    s, _, z = zip_download("")
+    names = zipfile.ZipFile(io.BytesIO(z)).namelist()
+    check(s == 200 and "restore/data.bin" in names and not any(n.lower().startswith(".ferry/") for n in names),
+          "zip of everything leaves out .ferry (the key stays private)")
 
     # Fill every connection slot with idle sockets: the next one gets 503.
     idle = [socket.create_connection(("127.0.0.1", PORT)) for _ in range(32)]

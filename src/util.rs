@@ -28,11 +28,17 @@ const fn build_crc_table() -> [u32; 256] {
 
 /// Standard CRC-32 (same as zlib / the JS in index.html). Detects corrupted chunks.
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
+    crc32_update(0, data)
+}
+
+/// Continue a CRC over more data: `crc32_update(crc32(a), b) == crc32(a ++ b)`.
+/// Lets a big file be checksummed piece by piece.
+pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
+    let mut c = !crc;
     for &b in data {
         c = CRC_TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
     }
-    c ^ 0xFFFF_FFFF
+    !c
 }
 
 /// FNV-1a 64-bit hash. Deterministic across runs (unlike std's RandomState),
@@ -347,6 +353,7 @@ mod tests {
     fn crc32_known_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32_update(crc32(b"1234"), b"56789"), 0xCBF4_3926, "piece by piece");
     }
 
     #[test]

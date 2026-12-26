@@ -49,7 +49,10 @@ written, and the phone only ever sends the chunks that are missing, similar to h
 Tap **Get from PC** on the phone to browse the folder and download files. By default that's the
 folder ferry saves into; pick another with `--share "D:\Music"`. Downloads resume after an
 interruption (HTTP range requests), and nothing outside the shared folder can be reached.
-Start with `--no-share` if the phone should only be able to send.
+**Download this folder (.zip)** gets a whole folder (subfolders included) as one zip. It's
+built on the fly without temporary files, has a known size so the phone shows progress, and
+resumes after an interruption like a single file. Start with `--no-share` if the phone should
+only be able to send.
 
 ### New link
 The key in the link is saved in `.ferry/key` so the link keeps working after restarts. If the
@@ -61,6 +64,10 @@ file is readable only by your user.
 `ferry install --dir "D:\PhoneBackup"` makes ferry start by itself whenever you log in (a Run
 entry on Windows, a systemd user service on Linux, a LaunchAgent on macOS; no admin rights).
 `ferry uninstall` undoes it.
+
+On Windows ferry also puts an icon in the notification area (it may be under the `^`). Hover
+it to see how many files have arrived; right-click it to copy the phone link, open the received
+folder, show the ferry window (with the QR code), or quit. `--no-tray` turns it off.
 
 ### If something interrupts it
 - **PC turns off or Wi-Fi drops:** leave the page open. It shows "waiting to reconnect" and
@@ -100,6 +107,8 @@ entry on Windows, a systemd user service on Linux, a LaunchAgent on macOS; no ad
 | `src/restore.rs` | PC → phone downloads: safe path checks, HTTP ranges, dates by hand |
 | `src/startup.rs` | `#[cfg]` per operating system, running other programs with `Command` |
 | `src/qr.rs` | A QR code encoder from scratch: bit packing, Reed–Solomon over GF(256), masks |
+| `src/zip.rs` | A streaming zip writer: byte layout computed up front, ZIP64, any byte range on request |
+| `src/tray.rs` | The Windows tray icon through the raw C API: `#[repr(C)]` structs, callbacks, a message loop |
 | `src/tls.rs` | HTTPS with `rustls`: a self-signed certificate, an enum that implements `Read`/`Write` |
 | `static/index.html` | Phone UI: chunking with `Blob.slice`, parallel workers, retry/backoff |
 
@@ -115,7 +124,8 @@ The end-to-end test checks: wrong key rejected, bad checksum rejected, chunks ou
 (SHA-256), modified time kept, re-send skipped, path traversal blocked, empty files, no body
 read before the key check, `.ferry/` protected, connection limit, downloads (ranges, escapes),
 security headers, `new-key` invalidating the old link, `--no-share`, the saved certificate being
-served and kept across restarts, plain `http://` redirected to `https://`, and `--no-tls`.
+served and kept across restarts, plain `http://` redirected to `https://`, `--no-tls`, and a
+folder downloaded as a zip (valid, resumable from the middle, without `.ferry`).
 
 The unit tests recreate each crash state on disk (mid-rename, lost `.part`, torn log line).
 CI runs everything on Windows, Linux and macOS for every push. Pushing a tag like `v0.2.0`

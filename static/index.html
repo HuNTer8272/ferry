@@ -48,6 +48,7 @@
   .crumbs { margin:16px 0 0; font-size:14px; color:var(--muted); word-break:break-all; }
   .crumbs a, a.dl { color:var(--accent); text-decoration:none; font-weight:600; }
   li.dir { cursor:pointer; }
+  a.btn.zip { display:block; text-align:center; text-decoration:none; margin-top:12px; }
 </style>
 </head>
 <body>
@@ -62,6 +63,7 @@
 
   <div id="get-view" hidden>
     <div class="crumbs" id="crumbs"></div>
+    <a class="btn zip" id="zipall" hidden>Download this folder (.zip)</a>
     <ul id="remote"></ul>
     <div class="hint">Files download to your phone's Downloads folder. If a download is
       interrupted, retry it from the browser's downloads list and it continues where it stopped.</div>
@@ -262,6 +264,7 @@ async function showRemote(path) {
   remotePath = path;
   const list = $("remote");
   emptyRow(list, "Loading…");
+  $("zipall").hidden = true;
   let res;
   try { res = await api("GET", "/api/files?" + new URLSearchParams({ k: KEY, path })); setOnline(true); }
   catch (e) {
@@ -284,6 +287,13 @@ async function showRemote(path) {
   parts.forEach((part, i) => crumbs.append(" / ", crumb(part, parts.slice(0, i + 1).join("/"))));
 
   if (!res.entries.length) { emptyRow(list, "This folder is empty."); return; }
+  // Everything in this folder (and its subfolders) as one zip. It resumes
+  // like any download if the Wi-Fi drops.
+  const zipall = $("zipall");
+  zipall.href = "/api/zip?" + new URLSearchParams({ k: KEY, path });
+  zipall.download = "";  // download it, named by the PC (the folder's name)
+  zipall.textContent = path ? "Download this folder (.zip)" : "Download everything (.zip)";
+  zipall.hidden = false;
   list.replaceChildren();
   for (const e of res.entries) {
     const full = path ? path + "/" + e.name : e.name;

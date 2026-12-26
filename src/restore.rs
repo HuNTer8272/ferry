@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::util::json_escape;
+use crate::zip;
 
 /// The folder the phone may browse. Nothing outside it can be reached.
 pub struct Share {
@@ -114,6 +115,50 @@ impl Share {
         }
         let name = path.file_name().map_or("file".into(), |n| n.to_string_lossy().into_owned());
         Ok(Download { file: File::open(&path)?, size: meta.len(), modified: meta.modified()?, name })
+    }
+}
+
+impl Share {
+    /// Every file under a folder, for "download all". Returns the files,
+    /// sorted by path, and a name for the zip.
+    ///
+    /// Symlinks (and Windows junctions) are skipped rather than followed: one
+    /// could point outside the shared folder, or back at its own parent and
+    /// loop forever.
+    pub fn zip_entries(&self, rel: &str) -> Result<(Vec<zip::Entry>, String), Error> {
+        let dir = self.resolve(rel)?;
+        if !dir.is_dir() {
+            return Err(Error::NotAFolder);
+        }
+        let mut files = Vec::new();
+        // A stack of folders still to look into, instead of recursion.
+        let mut todo = vec![(dir.clone(), String::new())];
+        while let Some((folder, prefix)) = todo.pop() {
+            for item in fs::read_dir(&folder)? {
+                let item = item?;
+                let name = item.file_name().to_string_lossy().into_owned();
+                if folder == self.root && name.eq_ignore_ascii_case(".ferry") {
+                    continue;
+                }
+                let kind = item.file_type()?; // doesn't follow symlinks
+                let path = format!("{prefix}{name}");
+                if kind.is_dir() {
+                    todo.push((item.path(), format!("{path}/")));
+                } else if kind.is_file() {
+                    let meta = item.metadata()?;
+                    let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+                    files.push(zip::Entry {
+                        path: item.path(),
+                        name: path,
+                        size: meta.len(),
+                        mtime: mtime.map_or(0, |d| d.as_secs()),
+                    });
+                }
+            }
+        }
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        let base = dir.file_name().map_or("ferry".into(), |n| n.to_string_lossy().into_owned());
+        Ok((files, format!("{base}.zip")))
     }
 }
 

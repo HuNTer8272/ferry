@@ -10,7 +10,9 @@ mod restore;
 mod startup;
 mod tls;
 mod transfer;
+mod tray;
 mod util;
+mod zip;
 
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
@@ -39,7 +41,7 @@ const STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 
 const USAGE: &str = "\
-Usage: ferry [--dir <folder>] [--share <folder> | --no-share] [--port <port>] [--no-qr] [--no-tls]
+Usage: ferry [--dir <folder>] [--share <folder> | --no-share] [--port <port>] [--no-qr] [--no-tls] [--no-tray]
        ferry install [same options]   start ferry by itself whenever you log in
        ferry uninstall                stop starting it at login
        ferry new-key [--dir <folder>] make a new link; the old one stops working
@@ -49,7 +51,8 @@ Usage: ferry [--dir <folder>] [--share <folder> | --no-share] [--port <port>] [-
   --no-share  the phone can only send, not download anything
   --port      port to listen on                  (default: 8787)
   --no-qr     don't print the QR code of the link
-  --no-tls    plain http, without encryption (not recommended)";
+  --no-tls    plain http, without encryption (not recommended)
+  --no-tray   no icon in the Windows notification area";
 
 enum Mode {
     Run,
@@ -66,6 +69,7 @@ struct Config {
     port: u16,
     qr: bool,
     tls: bool,
+    tray: bool,
 }
 
 impl Config {
@@ -93,6 +97,7 @@ fn parse_args() -> Result<Config, String> {
         port: 8787,
         qr: true,
         tls: true,
+        tray: true,
     };
     // `peekable` lets us look at the first argument without consuming it.
     let mut args = std::env::args().skip(1).peekable();
@@ -115,6 +120,7 @@ fn parse_args() -> Result<Config, String> {
             "--no-share" => cfg.no_share = true,
             "--no-qr" => cfg.qr = false,
             "--no-tls" => cfg.tls = false,
+            "--no-tray" => cfg.tray = false,
             "--help" | "-h" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -243,6 +249,9 @@ fn main() {
         None => println!("  Warning: --no-tls, so files and the key travel unencrypted over the Wi-Fi.\n"),
     }
     println!("Press Ctrl+C to stop. Unfinished transfers resume next time.");
+    if cfg.tray {
+        tray::start(link.clone(), dir.clone());
+    }
 
     let app = Arc::new(App { store, share, token, tls: tls.map(|t| t.config) });
     let active = Arc::new(AtomicUsize::new(0));
@@ -338,6 +347,9 @@ fn install_at_login(cfg: &Config, dir: &str, share: Option<&str>) {
     if !cfg.tls {
         args.push("--no-tls".into());
     }
+    if !cfg.tray {
+        args.push("--no-tray".into());
+    }
     // On Linux/macOS the output goes to a log, where a QR code is just noise.
     // On Windows it's a (minimised) console window you can open to scan it.
     if !cfg.qr || !cfg!(windows) {
@@ -384,11 +396,15 @@ fn key_ok(req: &http::Request, token: &str) -> bool {
     req.query.get("k").is_some_and(|k| util::ct_eq(k.as_bytes(), token.as_bytes()))
 }
 
-/// What a request gets back: a small in-memory body, or a file streamed
+type Headers = Vec<(&'static str, String)>;
+
+/// What a request gets back: a small in-memory body, or something streamed
 /// straight from disk (downloads can be gigabytes).
 enum Reply {
     Data(u16, &'static str, Vec<u8>),
-    File { status: u16, headers: Vec<(&'static str, String)>, file: std::fs::File, start: u64, len: u64 },
+    File { status: u16, headers: Headers, file: std::fs::File, start: u64, len: u64 },
+    /// A whole folder as a zip, bytes `start..start + len` of it.
+    Zip { status: u16, headers: Headers, zip: zip::Zip, start: u64, len: u64 },
 }
 
 /// `From` lets the many `(status, type, body)` returns turn into a `Reply`
@@ -430,30 +446,43 @@ fn handle(stream: TcpStream, app: &App) {
     };
     let sent = match reply {
         Reply::Data(status, ctype, body) => http::respond(&mut conn, status, ctype, &body),
-        Reply::File { status, headers, file, start, len } => send_file(&mut conn, status, &headers, file, start, len),
+        Reply::File { status, headers, mut file, start, len } => {
+            send_stream(&mut conn, status, "application/octet-stream", &headers, len, |out| {
+                use std::io::{Read, Seek, SeekFrom};
+                file.seek(SeekFrom::Start(start))?;
+                // `take` limits the reader to `len` bytes; `io::copy` streams
+                // them through the buffer, so even a 10 GB video never sits
+                // in memory.
+                std::io::copy(&mut file.take(len), out).map(|_| ())
+            })
+        }
+        Reply::Zip { status, headers, zip, start, len } => {
+            send_stream(&mut conn, status, "application/zip", &headers, len, |out| zip.write_range(out, start, len))
+        }
     };
     if sent.is_ok() {
         conn.finish();
     }
 }
 
-fn send_file(
+/// Send the headers, then let `body` write `len` bytes.
+///
+/// `body` is a closure (`impl FnOnce(...)`): the caller passes in the code
+/// that produces the bytes, and this function wraps it with what every
+/// streamed reply needs.
+fn send_stream(
     conn: &mut tls::Conn,
     status: u16,
+    ctype: &str,
     headers: &[(&'static str, String)],
-    mut file: std::fs::File,
-    start: u64,
     len: u64,
+    body: impl FnOnce(&mut std::io::BufWriter<&mut tls::Conn>) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
-    file.seek(SeekFrom::Start(start))?;
     // Collect the output in 64 KB pieces: far fewer system calls, and over
     // TLS full-size encrypted records instead of many small ones.
     let mut out = std::io::BufWriter::with_capacity(64 * 1024, conn);
-    http::respond_head(&mut out, status, "application/octet-stream", len, headers)?;
-    // `take` limits the reader to `len` bytes; `io::copy` streams them through
-    // the buffer, so even a 10 GB video never sits in memory.
-    std::io::copy(&mut file.take(len), &mut out)?;
+    http::respond_head(&mut out, status, ctype, len, headers)?;
+    body(&mut out)?;
     out.flush()
 }
 
@@ -500,7 +529,7 @@ fn route(req: &http::Request, app: &App) -> Reply {
     let path = req.query.get("path").map_or("", String::as_str);
     match (req.method.as_str(), req.path.as_str()) {
         // `"a" | "b"` inside a pattern matches either string.
-        ("GET", "/api/files" | "/api/download") => match &app.share {
+        ("GET", "/api/files" | "/api/download" | "/api/zip") => match &app.share {
             Some(share) => share_route(req, share, path),
             None => (403, TEXT, b"downloads are turned off on this PC (ferry was started with --no-share)".to_vec())
                 .into(),
@@ -511,8 +540,10 @@ fn route(req: &http::Request, app: &App) -> Reply {
 
 /// PC -> phone: folder listings and downloads.
 fn share_route(req: &http::Request, share: &restore::Share, path: &str) -> Reply {
-    if req.path == "/api/download" {
-        return download(req, share, path);
+    match req.path.as_str() {
+        "/api/download" => return download(req, share, path),
+        "/api/zip" => return download_zip(req, share, path),
+        _ => {}
     }
     match share.list_json(path) {
         Ok(json) => (200, JSON, json.into_bytes()).into(),
@@ -537,30 +568,50 @@ fn download(req: &http::Request, share: &restore::Share, path: &str) -> Reply {
     };
     let etag = restore::etag(d.size, d.modified);
     let last_modified = restore::http_date(d.modified);
-    // If-Range: "resume only if it's still the same file", else send it all.
-    let unchanged = req.headers.get("if-range").is_none_or(|v| *v == etag || *v == last_modified);
-    let range = match unchanged {
-        true => restore::parse_range(req.headers.get("range").map(String::as_str), d.size),
-        false => restore::Range::Full,
-    };
     let mut headers = vec![
-        ("Accept-Ranges", "bytes".to_string()),
-        ("ETag", etag),
-        ("Last-Modified", last_modified),
+        ("ETag", etag.clone()),
+        ("Last-Modified", last_modified.clone()),
         ("Content-Disposition", restore::content_disposition(&d.name)),
     ];
-    let (status, start, len) = match range {
-        restore::Range::Full => (200, 0, d.size),
+    let (status, start, len) = pick_range(req, d.size, &[&etag, &last_modified], &mut headers);
+    Reply::File { status, headers, file: d.file, start, len }
+}
+
+/// "Download all": the folder and everything in it as one zip.
+fn download_zip(req: &http::Request, share: &restore::Share, path: &str) -> Reply {
+    let (entries, name) = match share.zip_entries(path) {
+        Ok(found) => found,
+        Err(e) => return share_error(e).into(),
+    };
+    let zip = zip::Zip::new(entries);
+    let etag = zip.etag();
+    let mut headers = vec![("ETag", etag.clone()), ("Content-Disposition", restore::content_disposition(&name))];
+    let (status, start, len) = pick_range(req, zip.size(), &[&etag], &mut headers);
+    Reply::Zip { status, headers, zip, start, len }
+}
+
+/// Which bytes to send of something `size` bytes long: all of it, or the part
+/// a resuming browser asks for in `Range`. `If-Range` carries what the browser
+/// saw last time; if it isn't one of `validators`, the thing changed, so it
+/// gets everything again. Returns (status, start, length).
+fn pick_range(req: &http::Request, size: u64, validators: &[&str], headers: &mut Headers) -> (u16, u64, u64) {
+    headers.push(("Accept-Ranges", "bytes".to_string()));
+    let unchanged = req.headers.get("if-range").is_none_or(|v| validators.contains(&v.as_str()));
+    let range = match unchanged {
+        true => restore::parse_range(req.headers.get("range").map(String::as_str), size),
+        false => restore::Range::Full,
+    };
+    match range {
+        restore::Range::Full => (200, 0, size),
         restore::Range::Part(a, b) => {
-            headers.push(("Content-Range", format!("bytes {a}-{b}/{}", d.size)));
+            headers.push(("Content-Range", format!("bytes {a}-{b}/{size}")));
             (206, a, b - a + 1)
         }
         restore::Range::Unsatisfiable => {
-            headers.push(("Content-Range", format!("bytes */{}", d.size)));
+            headers.push(("Content-Range", format!("bytes */{size}")));
             (416, 0, 0) // headers only
         }
-    };
-    Reply::File { status, headers, file: d.file, start, len }
+    }
 }
 
 /// Phone -> PC: status checks and chunk uploads.
@@ -579,6 +630,7 @@ fn transfer_route(req: &http::Request, store: &Store) -> (u16, &'static str, Vec
                 (Some(idx), Some(crc)) => store.write_chunk(&key, idx, &req.body, crc).map(|saved| {
                     if let Some(path) = &saved {
                         println!("  received  {path}  ({})", util::human_bytes(key.size));
+                        tray::file_received();
                     }
                     format!(r#"{{"complete":{},"savedAs":{}}}"#, saved.is_some(), transfer::json_opt(&saved))
                 }),
