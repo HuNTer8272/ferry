@@ -80,7 +80,8 @@
     <div class="bar"><i id="totalbar"></i></div>
     <div class="row"><span id="counts">No files selected</span><span id="bytes"></span></div>
   </div>
-  <div class="hint">Keep this tab open with the screen on. If the PC goes off or Wi-Fi drops,
+  <div class="hint">Keep this tab open in front (the screen stays on by itself while sending,
+    on most phones). If the PC goes off or Wi-Fi drops,
     it waits and continues automatically. If you close the tab, pick the same files again and
     it resumes from where it stopped.</div>
 
@@ -231,8 +232,26 @@ async function sendFile(it) {
   setState(it, "done", "Saved ✓  " + savedAs);
 }
 
+// Keep the phone's screen on while sending: when the screen turns off, the
+// browser pauses this page and the transfer stops until you come back.
+// (Only allowed on https pages, which ferry's are.)
+let wakeLock = null;
+async function keepAwake(on) {
+  try {
+    if (on && !wakeLock && "wakeLock" in navigator && document.visibilityState === "visible") {
+      wakeLock = await navigator.wakeLock.request("screen");
+      wakeLock.addEventListener("release", () => { wakeLock = null; });
+    } else if (!on && wakeLock) {
+      const lock = wakeLock; wakeLock = null; await lock.release();
+    }
+  } catch { wakeLock = null; }  // not supported or refused: carry on without it
+}
+// The browser drops the lock when you switch away; take it again on return.
+document.addEventListener("visibilitychange", () => { if (running) keepAwake(true); });
+
 $("send").onclick = async () => {
   running = true; paused = false; $("clear").textContent = "Pause"; $("err").innerHTML = "";
+  keepAwake(true);
   updateTotals();
   const queue = items.filter(it => it.state !== "done");
   const fileWorker = async () => {
@@ -248,6 +267,7 @@ $("send").onclick = async () => {
   };
   await Promise.all(Array.from({ length: FILE_PARALLEL }, fileWorker));
   running = false; paused = false; $("clear").textContent = "Clear"; updateTotals();
+  keepAwake(false);
 };
 
 // ---------- get files from the PC ----------

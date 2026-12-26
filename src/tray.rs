@@ -12,11 +12,14 @@
 
 /// Start the tray icon on its own thread. Never fails: if Windows refuses
 /// (no desktop, e.g. over SSH), ferry simply runs without one.
-pub fn start(link: String, folder: String) {
+///
+/// `link_base` is the phone link without the key (`https://ip:port/?k=`);
+/// the key is read from `key_file` when copying, so it's always the current one.
+pub fn start(link_base: String, key_file: std::path::PathBuf, folder: String) {
     #[cfg(windows)]
-    std::thread::spawn(move || win::run(link, folder));
+    std::thread::spawn(move || win::run(link_base, key_file, folder));
     #[cfg(not(windows))]
-    let _ = (link, folder);
+    let _ = (link_base, key_file, folder);
 }
 
 /// Count one received file in the icon's tooltip.
@@ -28,6 +31,7 @@ pub fn file_received() {
 #[cfg(windows)]
 mod win {
     use std::ffi::c_void;
+    use std::path::PathBuf;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering};
     use std::sync::OnceLock;
@@ -191,7 +195,7 @@ mod win {
     /// data as an argument. These statics are how it reaches it. `OnceLock`
     /// is set once and then read from any thread; atomics can change safely
     /// from any thread without a lock.
-    static INFO: OnceLock<(String, String)> = OnceLock::new(); // (link, folder)
+    static INFO: OnceLock<(String, PathBuf, String)> = OnceLock::new(); // (link base, key file, folder)
     static HWND: AtomicIsize = AtomicIsize::new(0);
     static ICON: AtomicIsize = AtomicIsize::new(0);
     static RECEIVED: AtomicUsize = AtomicUsize::new(0);
@@ -220,8 +224,8 @@ mod win {
         }
     }
 
-    pub fn run(link: String, folder: String) {
-        let _ = INFO.set((link, folder));
+    pub fn run(link_base: String, key_file: PathBuf, folder: String) {
+        let _ = INFO.set((link_base, key_file, folder));
         unsafe {
             let instance = GetModuleHandleW(null());
             let class_name = wide("ferry-tray");
@@ -359,11 +363,12 @@ mod win {
         DestroyMenu(menu);
         PostMessageW(hwnd, 0, 0, 0); // WM_NULL, as the docs advise after a tray menu
 
-        let Some((link, folder)) = INFO.get() else { return };
+        let Some((link_base, key_file, folder)) = INFO.get() else { return };
         match choice {
             SHOW => show_window(),
             COPY_LINK => {
-                if copy_to_clipboard(hwnd, link) {
+                let key = std::fs::read_to_string(key_file).unwrap_or_default();
+                if copy_to_clipboard(hwnd, &format!("{link_base}{}", key.trim())) {
                     notify(hwnd, "Phone link copied", "Send it to your phone, or scan the QR code in the ferry window.");
                 }
             }

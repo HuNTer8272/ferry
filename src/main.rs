@@ -37,6 +37,9 @@ const MAX_CONNECTIONS: usize = 32;
 const WRONG_KEY_DELAY: Duration = Duration::from_secs(1);
 /// Unfinished transfers untouched this long are deleted at startup.
 const STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Far bigger than any file a phone has; keeps per-file memory small (the
+/// chunk flags for a file this size take 4 MB).
+const MAX_FILE_SIZE: u64 = 16 << 40; // 16 TiB
 /// The TLS handshake must finish within this time.
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -83,7 +86,7 @@ struct App {
     store: Store,
     /// `None` when started with `--no-share`: downloads are turned off.
     share: Option<restore::Share>,
-    token: String,
+    key: AccessKey,
     /// `None` with `--no-tls`.
     tls: Option<Arc<rustls::ServerConfig>>,
 }
@@ -161,7 +164,7 @@ fn main() {
         let ip = util::lan_ip();
         println!("Made a new access key. The old link no longer works.");
         print_link(&make_link(&cfg, ip.as_deref(), &token), cfg.qr && ip.is_some());
-        println!("If ferry is running right now, close it and start it again so it uses the new key.");
+        println!("A ferry that is running now switches to the new key within a second.");
         return;
     }
 
@@ -250,10 +253,12 @@ fn main() {
     }
     println!("Press Ctrl+C to stop. Unfinished transfers resume next time.");
     if cfg.tray {
-        tray::start(link.clone(), dir.clone());
+        // The tray re-reads the key when copying, so `ferry new-key` shows up there too.
+        tray::start(make_link(&cfg, ip.as_deref(), ""), cfg.dir.join(".ferry").join("key"), dir.clone());
     }
 
-    let app = Arc::new(App { store, share, token, tls: tls.map(|t| t.config) });
+    let key = AccessKey::new(cfg.dir.join(".ferry").join("key"), token);
+    let app = Arc::new(App { store, share, key, tls: tls.map(|t| t.config) });
     let active = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
         let stream = match conn {
@@ -392,6 +397,36 @@ fn new_token(dir: &Path) -> std::io::Result<String> {
     Ok(t)
 }
 
+/// The access key, as saved in `.ferry/key`. It's re-read from the file at
+/// most once a second, so `ferry new-key` takes effect in a ferry that is
+/// already running: the leaked link stops working without a restart.
+struct AccessKey {
+    path: PathBuf,
+    /// The key and when the file was last read. A `Mutex` because every
+    /// connection thread reads it and the occasional refresh changes it.
+    cached: std::sync::Mutex<(String, std::time::Instant)>,
+}
+
+impl AccessKey {
+    fn new(path: PathBuf, key: String) -> AccessKey {
+        AccessKey { path, cached: std::sync::Mutex::new((key, std::time::Instant::now())) }
+    }
+
+    fn current(&self) -> String {
+        let mut cached = self.cached.lock().unwrap();
+        if cached.1.elapsed() >= Duration::from_secs(1) {
+            cached.1 = std::time::Instant::now();
+            // A missing or damaged file keeps the key we have.
+            if let Ok(text) = std::fs::read_to_string(&self.path) {
+                if util::is_strong_token(text.trim()) {
+                    cached.0 = text.trim().to_string();
+                }
+            }
+        }
+        cached.0.clone()
+    }
+}
+
 fn key_ok(req: &http::Request, token: &str) -> bool {
     req.query.get("k").is_some_and(|k| util::ct_eq(k.as_bytes(), token.as_bytes()))
 }
@@ -433,16 +468,17 @@ fn handle(stream: TcpStream, app: &App) {
     // reading means a stranger on the Wi-Fi can't make us allocate 4 MB per
     // connection without knowing the key.
     let body_limit = |req: &http::Request| {
-        if req.method == "PUT" && req.path == "/api/chunk" && key_ok(req, &app.token) {
+        if req.method == "PUT" && req.path == "/api/chunk" && key_ok(req, &app.key.current()) {
             transfer::CHUNK_SIZE as usize
         } else {
             0
         }
     };
-    let reply = match http::read_request(&mut conn, body_limit) {
-        Ok(Some(req)) => route(&req, app),
+    // `unread`: the request may still have a body we didn't read.
+    let (reply, unread) = match http::read_request(&mut conn, body_limit) {
+        Ok(Some(req)) => (route(&req, app), req.body_too_large),
         Ok(None) => return,
-        Err(e) => (400, TEXT, e.into_bytes()).into(),
+        Err(e) => ((400, TEXT, e.into_bytes()).into(), true),
     };
     let sent = match reply {
         Reply::Data(status, ctype, body) => http::respond(&mut conn, status, ctype, &body),
@@ -462,6 +498,10 @@ fn handle(stream: TcpStream, app: &App) {
     };
     if sent.is_ok() {
         conn.finish();
+    }
+    if unread {
+        // A whole chunk, plus room for headers; a slow phone gets 15 s.
+        conn.close_unread(transfer::CHUNK_SIZE + 64 * 1024, Duration::from_secs(15));
     }
 }
 
@@ -519,7 +559,7 @@ fn route(req: &http::Request, app: &App) -> Reply {
     if !req.path.starts_with("/api/") {
         return (404, TEXT, b"not found".to_vec()).into();
     }
-    if !key_ok(req, &app.token) {
+    if !key_ok(req, &app.key.current()) {
         thread::sleep(WRONG_KEY_DELAY);
         return (403, TEXT, b"wrong or missing key - open the exact link ferry printed".to_vec()).into();
     }
@@ -658,7 +698,13 @@ fn transfer_route(req: &http::Request, store: &Store) -> (u16, &'static str, Vec
 fn file_key(req: &http::Request) -> Result<FileKey, String> {
     let q = &req.query;
     let rel_path = q.get("path").filter(|p| !p.is_empty()).ok_or("missing path")?.clone();
-    let size = q.get("size").and_then(|v| v.parse().ok()).ok_or("missing/bad size")?;
+    let size: u64 = q.get("size").and_then(|v| v.parse().ok()).ok_or("missing/bad size")?;
+    // The PC keeps one "have it" flag per chunk in memory. Without a limit, a
+    // made-up size of exabytes would try to allocate terabytes for them, and
+    // Rust stops the whole program when memory can't be had.
+    if size > MAX_FILE_SIZE {
+        return Err(format!("file too large (the limit is {})", util::human_bytes(MAX_FILE_SIZE)));
+    }
     let mtime_ms = q.get("mtime").and_then(|v| v.parse().ok()).unwrap_or(0);
     Ok(FileKey { rel_path, size, mtime_ms })
 }

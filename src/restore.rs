@@ -134,18 +134,33 @@ impl Share {
         // A stack of folders still to look into, instead of recursion.
         let mut todo = vec![(dir.clone(), String::new())];
         while let Some((folder, prefix)) = todo.pop() {
-            for item in fs::read_dir(&folder)? {
-                let item = item?;
+            // A subfolder we may not read (a system or other user's folder)
+            // is left out instead of failing the whole zip. Only the folder
+            // the phone asked for has to be readable.
+            let items = match fs::read_dir(&folder) {
+                Ok(items) => items,
+                Err(e) if folder == dir => return Err(e.into()),
+                Err(_) => continue,
+            };
+            // `flatten` skips entries that failed to read (`Err`) and
+            // unwraps the rest.
+            for item in items.flatten() {
                 let name = item.file_name().to_string_lossy().into_owned();
                 if folder == self.root && name.eq_ignore_ascii_case(".ferry") {
                     continue;
                 }
-                let kind = item.file_type()?; // doesn't follow symlinks
+                let Ok(kind) = item.file_type() else { continue }; // doesn't follow symlinks
                 let path = format!("{prefix}{name}");
                 if kind.is_dir() {
                     todo.push((item.path(), format!("{path}/")));
                 } else if kind.is_file() {
-                    let meta = item.metadata()?;
+                    let Ok(meta) = item.metadata() else { continue };
+                    // A file another program has locked, or we may not read,
+                    // would break the download halfway, on every retry. Leave
+                    // it out now instead. (Zip names are limited to 64 KB.)
+                    if File::open(item.path()).is_err() || path.len() > u16::MAX as usize {
+                        continue;
+                    }
                     let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
                     files.push(zip::Entry {
                         path: item.path(),

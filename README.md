@@ -56,9 +56,9 @@ only be able to send.
 
 ### New link
 The key in the link is saved in `.ferry/key` so the link keeps working after restarts. If the
-link leaked (a screenshot, a shared chat), run `ferry new-key --dir "D:\PhoneBackup"` and
-restart ferry: the old link stops working and a new one is printed. On Linux and macOS the key
-file is readable only by your user.
+link leaked (a screenshot, a shared chat), run `ferry new-key --dir "D:\PhoneBackup"`: it
+prints the new link, and within a second the old one stops working, even in a ferry that is
+already running. On Linux and macOS the key file is readable only by your user.
 
 ### Start with the PC
 `ferry install --dir "D:\PhoneBackup"` makes ferry start by itself whenever you log in (a Run
@@ -123,7 +123,8 @@ The end-to-end test checks: wrong key rejected, bad checksum rejected, chunks ou
 **kill -9 of the server then resume**, duplicate chunks harmless, byte-identical output
 (SHA-256), modified time kept, re-send skipped, path traversal blocked, empty files, no body
 read before the key check, `.ferry/` protected, connection limit, downloads (ranges, escapes),
-security headers, `new-key` invalidating the old link, `--no-share`, the saved certificate being
+security headers, `new-key` invalidating the old link in a running ferry, a rejected 4 MB upload
+still getting its 403, an absurd file size refused without harm, `--no-share`, the saved certificate being
 served and kept across restarts, plain `http://` redirected to `https://`, `--no-tls`, and a
 folder downloaded as a zip (valid, resumable from the middle, without `.ferry`).
 
@@ -133,7 +134,8 @@ builds release binaries for all three.
 
 ## Current limits
 - The phone tab has to stay open in the foreground. Browsers pause background tabs; fixing
-  this needs a native app (see roadmap).
+  this needs a native app (see roadmap). While sending, the page keeps the screen on by itself
+  (Screen Wake Lock, on most current phone browsers), so the phone doesn't sleep mid-transfer.
 - Folder picking on Android depends on the browser version. Selecting many files with
   **＋ Files** always works.
 - The certificate is self-signed, so the phone shows a warning once (and again after the browser

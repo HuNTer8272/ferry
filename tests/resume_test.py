@@ -154,6 +154,18 @@ def main():
             first = "(timed out)"
     check(first.startswith("HTTP/1.1 403"), f"body isn't read before the key is checked: {first[:20]!r}")
 
+    # ...but the phone, which does send the whole 4 MB, must still get that
+    # 403 (not a reset connection), or it would retry forever.
+    try:
+        s, _ = call("PUT", "/api/chunk", {**meta, "k": "wrong", "chunk": 0}, data[:CHUNK], {"X-Crc32": "0"})
+    except OSError as e:
+        s = type(e).__name__
+    check(s == 403, f"a rejected 4 MB upload still gets its answer: {s}")
+
+    s, _ = call("GET", "/api/status", {"path": "huge.bin", "size": 2**63, "mtime": 0, "k": key})
+    s2, _ = call("GET", "/api/status", {**meta, "k": key})
+    check(s == 400 and s2 == 200, f"an absurd file size is refused and the PC keeps running: {s}, then {s2}")
+
     s, _ = call("GET", "/api/status", {"path": ".ferry/key", "size": 3, "mtime": 0, "k": key})
     s, _ = call("PUT", "/api/chunk", {"path": ".ferry/key", "size": 3, "mtime": 0, "k": key, "chunk": 0},
                 b"abc", {"X-Crc32": format(zlib.crc32(b"abc"), "x")})
@@ -246,10 +258,11 @@ def main():
     s, _ = download(".ferry/tls-key.der")[:2]
     check(s == 404, "the certificate's private key can't be downloaded")
 
-    # `ferry new-key`: the old link stops working after a restart.
-    p.kill(); p.wait()
+    # `ferry new-key` while ferry is running: the old link stops working and
+    # the new one works, without a restart.
     subprocess.run([BIN, "new-key", "--dir", dest, "--no-qr"], check=True, stdout=subprocess.DEVNULL)
-    p, key3 = start(dest)
+    key3 = open(os.path.join(dest, ".ferry", "key")).read().strip()
+    time.sleep(1.2)  # the running ferry re-reads the key at most once a second
     s_old, _ = call("GET", "/api/status", {**meta, "k": key})
     s_new, _ = call("GET", "/api/status", {**meta, "k": key3})
     check(key3 != key and s_old == 403 and s_new == 200, f"new-key: old key -> {s_old}, new key -> {s_new}")

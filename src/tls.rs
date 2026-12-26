@@ -201,6 +201,34 @@ impl Conn {
             let _ = s.flush();
         }
     }
+
+    /// Close after answering *without* reading the request body (a rejected
+    /// upload). Closing a socket that still has unread data makes the OS
+    /// send a "reset", and the phone then loses our answer and only sees a
+    /// broken connection. So: tell the phone we're done sending, then read and
+    /// throw away what it is still sending (at most `limit` bytes, for at most
+    /// `time`), and only then close. A "lingering close", as web servers do.
+    pub fn close_unread(&self, limit: u64, time: Duration) {
+        use std::net::Shutdown;
+        let tcp = self.tcp();
+        let _ = tcp.shutdown(Shutdown::Write);
+        let started = Instant::now();
+        let mut buf = [0u8; 64 * 1024];
+        let mut seen = 0u64;
+        // Raw socket reads: over TLS these bytes are still encrypted, which
+        // is fine, they're thrown away anyway.
+        let mut raw = tcp;
+        while seen < limit {
+            let left = time.saturating_sub(started.elapsed());
+            if left.is_zero() || tcp.set_read_timeout(Some(left)).is_err() {
+                break;
+            }
+            match raw.read(&mut buf) {
+                Ok(0) | Err(_) => break, // the phone hung up, or time's up
+                Ok(n) => seen += n as u64,
+            }
+        }
+    }
 }
 
 // Implementing a trait for our own type: now `Conn` works anywhere std
