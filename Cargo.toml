@@ -1,6 +1,6 @@
 [package]
 name = "ferry"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Resumable phone-to-PC bulk file transfer over HTTPS. Std only, plus rustls for encryption."
 
