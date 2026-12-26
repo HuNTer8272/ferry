@@ -77,15 +77,46 @@ folder, show the ferry window (with the QR code), or quit. `--no-tray` turns it 
 
 ## How it works
 
+Each file is sent as 4 MB chunks. The phone first asks the PC which chunks it already has, then
+sends only the missing ones:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as 📱 Phone (browser)
+    participant F as 💻 PC (ferry, Rust)
+    participant D as 💾 PC disk
+
+    P->>F: GET /api/status?path&size&mtime
+    F->>D: read #lt;id#gt;.log
+    F-->>P: {"total":50, "done":[0,1,2,7]}
+
+    loop every missing chunk (3 in parallel)
+        P->>F: PUT /api/chunk?…&chunk=3<br/>X-Crc32: 9a3f… + 4 MB body
+        alt CRC matches
+            F->>D: write at offset 3 × 4 MB, then fsync
+            F->>D: append "3" to #lt;id#gt;.log
+            F-->>P: 200 OK
+        else CRC mismatch / network error
+            F-->>P: 422 (or no answer)
+            Note over P: retry with backoff<br/>0.5 s → 1 s → … → 8 s, forever
+        end
+    end
+
+    F->>D: log FINAL, rename .part → DCIM/Camera/IMG_001.jpg, log DONE
 ```
- Phone (browser)                                PC (ferry, Rust)
- ───────────────                                ─────────────────
- GET  /api/status?path&size&mtime   ───────►    looks up .ferry/<id>.log
-                                    ◄───────    {"total":50,"done":[0,1,2,7]}
- PUT  /api/chunk?...&chunk=3        ───────►    check CRC → write at offset 3×4MB
-      X-Crc32: 9a3f..   (4 MB body)             → fsync → append "3" to log
- ... 3 chunks in parallel, retry forever        all chunks done → rename .part
-     with exponential backoff ...                 to DCIM/Camera/IMG_001.jpg
+
+If the PC crashes or the Wi-Fi drops halfway, nothing is lost. When ferry is back, the phone
+asks for the status again and carries on from the chunks the log says are safely on disk:
+
+```mermaid
+flowchart LR
+    A["Phone sends chunks"] --> B{PC goes away?}
+    B -- no --> C["All chunks done → rename to real name ✅"]
+    B -- yes --> D["Phone shows 'waiting to reconnect'<br/>and keeps retrying"]
+    D --> E["ferry starts again<br/>replays .ferry/#lt;id#gt;.log"]
+    E --> F["GET /api/status → only missing chunks"]
+    F --> A
 ```
 
 - **File identity** = path + size + modified time, hashed (FNV-1a) into the state file name.
