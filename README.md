@@ -124,6 +124,13 @@ flowchart LR
   crash, the log can only ever under-report, never claim data that isn't on disk.
 - **Concurrency:** one thread per connection, a lock per file. Disk writes happen outside the
   lock, so chunks of the same file are written in parallel.
+- **Keep-alive:** the phone sends chunk after chunk over the same connection instead of opening
+  a new one (with a new TLS handshake) each time. On one PC over localhost that took a 4 MB chunk
+  from 60 ms to 46 ms (66 → 87 MB/s). Only requests with the right key keep a connection open,
+  and a quiet one is closed after 10 s.
+- **Finding the PC's address:** ferry lists the network adapters and picks the home Wi-Fi or
+  Ethernet one, skipping VPNs, Docker, WSL and Hyper-V. If the PC has several, the others are
+  printed too, so you can try them if the link doesn't open on the phone.
 - **Encryption:** every connection is TLS (1.3, or 1.2 for old browsers) with a certificate the
   PC made for itself. Someone who types `http://` is redirected to `https://`.
 
@@ -132,7 +139,8 @@ flowchart LR
 | File | What it teaches |
 |---|---|
 | `src/util.rs` | `const fn` (CRC table built at compile time), iterators, byte handling, unit tests |
-| `src/http.rs` | Parsing a protocol with `BufRead`, error handling with `Result` and `?` |
+| `src/http.rs` | Parsing a protocol with `BufRead`, error handling with `Result` and `?`, keep-alive |
+| `src/net.rs` | Listing network adapters through the OS C APIs (`unsafe`, raw pointers, linked lists) |
 | `src/transfer.rs` | Structs/enums, `Arc<Mutex<_>>` shared state, file I/O, `From` for errors |
 | `src/main.rs` | CLI args, `TcpListener`, threads, routing with `match` |
 | `src/restore.rs` | PC → phone downloads: safe path checks, HTTP ranges, dates by hand |
@@ -156,8 +164,9 @@ The end-to-end test checks: wrong key rejected, bad checksum rejected, chunks ou
 read before the key check, `.ferry/` protected, connection limit, downloads (ranges, escapes),
 security headers, `new-key` invalidating the old link in a running ferry, a rejected 4 MB upload
 still getting its 403, an absurd file size refused without harm, `--no-share`, the saved certificate being
-served and kept across restarts, plain `http://` redirected to `https://`, `--no-tls`, and a
-folder downloaded as a zip (valid, resumable from the middle, without `.ferry`).
+served and kept across restarts, plain `http://` redirected to `https://`, `--no-tls`, a
+folder downloaded as a zip (valid, resumable from the middle, without `.ferry`), several requests
+over one kept-alive connection (but not without the key), and `--version`.
 
 The unit tests recreate each crash state on disk (mid-rename, lost `.part`, torn log line).
 CI runs everything on Windows, Linux and macOS for every push. Pushing a tag like `v0.2.0`

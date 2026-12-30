@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------- CRC32
@@ -191,14 +190,6 @@ pub fn enable_ansi_colors() -> bool {
 }
 
 // ---------------------------------------------------------------- Misc
-/// Find this PC's LAN IP. Connecting a UDP socket sends no packets; it just
-/// makes the OS pick the outgoing interface, whose address we then read.
-pub fn lan_ip() -> Option<String> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
-    Some(sock.local_addr().ok()?.ip().to_string())
-}
-
 // ---------------------------------------------------------------- Access key
 /// No look-alike characters (0/o, 1/l/i), so the key is easy to type on a phone.
 const TOKEN_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";

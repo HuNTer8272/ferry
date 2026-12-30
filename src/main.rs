@@ -5,6 +5,7 @@
 //! Wi-Fi drops, the phone keeps retrying and continues where it left off.
 
 mod http;
+mod net;
 mod qr;
 mod restore;
 mod startup;
@@ -42,12 +43,16 @@ const STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);
 const MAX_FILE_SIZE: u64 = 16 << 40; // 16 TiB
 /// The TLS handshake must finish within this time.
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+/// After this many requests a connection is closed and the phone opens a new
+/// one, so no connection lives forever.
+const MAX_REQUESTS_PER_CONN: usize = 1000;
 
 const USAGE: &str = "\
 Usage: ferry [--dir <folder>] [--share <folder> | --no-share] [--port <port>] [--no-qr] [--no-tls] [--no-tray]
        ferry install [same options]   start ferry by itself whenever you log in
        ferry uninstall                stop starting it at login
        ferry new-key [--dir <folder>] make a new link; the old one stops working
+       ferry --version                show which version this is
 
   --dir       where received files are saved    (default: ./ferry-received)
   --share     folder the phone can download from (default: the --dir folder)
@@ -124,6 +129,11 @@ fn parse_args() -> Result<Config, String> {
             "--no-qr" => cfg.qr = false,
             "--no-tls" => cfg.tls = false,
             "--no-tray" => cfg.tray = false,
+            "--version" | "-V" => {
+                // `env!` reads the version from Cargo.toml when compiling.
+                println!("ferry {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -161,7 +171,7 @@ fn main() {
             eprintln!("error: can't make a new access key: {e}");
             std::process::exit(1);
         });
-        let ip = util::lan_ip();
+        let ip = lan_ip();
         println!("Made a new access key. The old link no longer works.");
         print_link(&make_link(&cfg, ip.as_deref(), &token), cfg.qr && ip.is_some());
         println!("A ferry that is running now switches to the new key within a second.");
@@ -203,7 +213,8 @@ fn main() {
 
     let dir = absolute_display(&cfg.dir);
     let shared = share.as_ref().map(|s| absolute_display(s.root()));
-    let ip = util::lan_ip();
+    let ips = net::lan_ips();
+    let ip = ips.first().map(|ip| ip.to_string());
     let link = make_link(&cfg, ip.as_deref(), &token);
 
     if let Mode::Install = cfg.mode {
@@ -229,7 +240,7 @@ fn main() {
         std::process::exit(1);
     });
 
-    println!("ferry is running.");
+    println!("ferry {} is running.", env!("CARGO_PKG_VERSION"));
     println!("  Saving to : {dir}");
     match &shared {
         Some(shared) => println!("  Sharing   : {shared}  (the phone can download from here)"),
@@ -237,6 +248,14 @@ fn main() {
     }
     // Only with a real IP: a QR code of "<your-pc-ip>" would be useless.
     print_link(&link, cfg.qr && ip.is_some());
+    if ips.len() > 1 {
+        let others: Vec<String> = ips[1..].iter().map(|ip| ip.to_string()).collect();
+        println!(
+            "  If the phone can't open it, this PC also has these addresses; use one instead of {}:\n      {}\n",
+            ips[0],
+            others.join(", ")
+        );
+    }
     match &tls {
         Some(t) => {
             if t.is_new {
@@ -318,6 +337,11 @@ impl Drop for ConnGuard {
 fn absolute_display(dir: &Path) -> String {
     let full = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()).display().to_string();
     full.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(full)
+}
+
+/// The best address of this PC for the phone, if it has any network.
+fn lan_ip() -> Option<String> {
+    net::lan_ips().first().map(|ip| ip.to_string())
 }
 
 fn make_link(cfg: &Config, ip: Option<&str>, token: &str) -> String {
@@ -453,7 +477,7 @@ impl From<(u16, &'static str, Vec<u8>)> for Reply {
 fn handle(stream: TcpStream, app: &App) {
     // If the phone vanishes mid-response, don't keep this thread forever.
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
-    let mut conn = match &app.tls {
+    let conn = match &app.tls {
         None => tls::Conn::Plain(stream),
         Some(config) => match tls::accept(config, stream, HANDSHAKE_DEADLINE) {
             Ok(tls::Accepted::Tls(conn)) => conn,
@@ -463,6 +487,9 @@ fn handle(stream: TcpStream, app: &App) {
             Err(_) => return,
         },
     };
+    // The reader owns the connection for its whole life; `get_mut` lends it
+    // out for writing answers, `into_inner` gives it back at the end.
+    let mut reader = http::Reader::new(conn);
 
     // Only an authorised chunk upload may send a body. Checking this before
     // reading means a stranger on the Wi-Fi can't make us allocate 4 MB per
@@ -474,35 +501,58 @@ fn handle(stream: TcpStream, app: &App) {
             0
         }
     };
-    // `unread`: the request may still have a body we didn't read.
-    let (reply, unread) = match http::read_request(&mut conn, body_limit) {
-        Ok(Some(req)) => (route(&req, app), req.body_too_large),
-        Ok(None) => return,
-        Err(e) => ((400, TEXT, e.into_bytes()).into(), true),
-    };
-    let sent = match reply {
-        Reply::Data(status, ctype, body) => http::respond(&mut conn, status, ctype, &body),
-        Reply::File { status, headers, mut file, start, len } => {
-            send_stream(&mut conn, status, "application/octet-stream", &headers, len, |out| {
-                use std::io::{Read, Seek, SeekFrom};
-                file.seek(SeekFrom::Start(start))?;
-                // `take` limits the reader to `len` bytes; `io::copy` streams
-                // them through the buffer, so even a 10 GB video never sits
-                // in memory.
-                std::io::copy(&mut file.take(len), out).map(|_| ())
-            })
+
+    // Keep-alive: answer requests one after another on the same connection,
+    // so the phone doesn't pay for a new TLS handshake per chunk.
+    for served in 1.. {
+        // `body_limit` only borrows, so it is `Copy` and can be passed every time.
+        // `unread`: the request may still have a body we didn't read.
+        let (reply, after, unread) = match http::read_request(&mut reader, body_limit) {
+            Ok(Some(req)) => {
+                // Only someone with the key may keep a connection open;
+                // otherwise a stranger could hold all MAX_CONNECTIONS slots.
+                let keep = !req.body_too_large
+                    && !req.wants_close
+                    && served < MAX_REQUESTS_PER_CONN
+                    && key_ok(&req, &app.key.current());
+                let after = if keep { http::After::KeepAlive } else { http::After::Close };
+                (route(&req, app), after, req.body_too_large)
+            }
+            // The phone closed the connection, or kept it quiet too long.
+            Ok(None) => break,
+            Err(e) => ((400, TEXT, e.into_bytes()).into(), http::After::Close, true),
+        };
+        let conn = reader.get_mut();
+        let sent = match reply {
+            Reply::Data(status, ctype, body) => http::respond_with(conn, status, ctype, &body, &[], after),
+            Reply::File { status, headers, mut file, start, len } => {
+                send_stream(conn, status, "application/octet-stream", &headers, len, after, |out| {
+                    use std::io::{Read, Seek, SeekFrom};
+                    file.seek(SeekFrom::Start(start))?;
+                    // `take` limits the reader to `len` bytes; `io::copy` streams
+                    // them through the buffer, so even a 10 GB video never sits
+                    // in memory.
+                    std::io::copy(&mut file.take(len), out).map(|_| ())
+                })
+            }
+            Reply::Zip { status, headers, zip, start, len } => {
+                send_stream(conn, status, "application/zip", &headers, len, after, |out| {
+                    zip.write_range(out, start, len)
+                })
+            }
+        };
+        if after == http::After::Close || sent.is_err() {
+            if sent.is_ok() {
+                conn.finish();
+            }
+            if unread {
+                // A whole chunk, plus room for headers; a slow phone gets 15 s.
+                reader.into_inner().close_unread(transfer::CHUNK_SIZE + 64 * 1024, Duration::from_secs(15));
+            }
+            return;
         }
-        Reply::Zip { status, headers, zip, start, len } => {
-            send_stream(&mut conn, status, "application/zip", &headers, len, |out| zip.write_range(out, start, len))
-        }
-    };
-    if sent.is_ok() {
-        conn.finish();
     }
-    if unread {
-        // A whole chunk, plus room for headers; a slow phone gets 15 s.
-        conn.close_unread(transfer::CHUNK_SIZE + 64 * 1024, Duration::from_secs(15));
-    }
+    reader.get_mut().finish();
 }
 
 /// Send the headers, then let `body` write `len` bytes.
@@ -516,12 +566,13 @@ fn send_stream(
     ctype: &str,
     headers: &[(&'static str, String)],
     len: u64,
+    after: http::After,
     body: impl FnOnce(&mut std::io::BufWriter<&mut tls::Conn>) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     // Collect the output in 64 KB pieces: far fewer system calls, and over
     // TLS full-size encrypted records instead of many small ones.
     let mut out = std::io::BufWriter::with_capacity(64 * 1024, conn);
-    http::respond_head(&mut out, status, ctype, len, headers)?;
+    http::respond_head(&mut out, status, ctype, len, headers, after)?;
     body(&mut out)?;
     out.flush()
 }
@@ -529,15 +580,16 @@ fn send_stream(
 /// Someone opened `http://` on the https port (typed it, or an old link):
 /// send them to the same place over `https://`.
 fn redirect_to_https(stream: TcpStream) {
-    let mut conn = tls::Conn::Plain(stream);
-    let Ok(Some(req)) = http::read_request(&mut conn, |_| 0) else { return };
+    let mut reader = http::Reader::new(tls::Conn::Plain(stream));
+    let Ok(Some(req)) = http::read_request(&mut reader, |_| 0) else { return };
+    let conn = reader.get_mut();
     // Only characters a host name or IP and port can have; anything else
     // could be an attempt to inject text into our response headers.
     let host = req.headers.get("host").filter(|h| {
         !h.is_empty() && h.len() <= 255 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
     });
     let Some(host) = host else {
-        let _ = http::respond(&mut conn, 400, TEXT, b"ferry uses https: open the https:// link it printed");
+        let _ = http::respond(conn, 400, TEXT, b"ferry uses https: open the https:// link it printed");
         return;
     };
     let mut location = format!("https://{host}/");
@@ -549,7 +601,7 @@ fn redirect_to_https(stream: TcpStream) {
     let body = format!("ferry uses https: {location}");
     // 307 (temporary), not 301: browsers remember a 301 forever, which would
     // break the link if you ever start ferry with --no-tls.
-    let _ = http::respond_with(&mut conn, 307, TEXT, body.as_bytes(), &[("Location", location)]);
+    let _ = http::respond_with(conn, 307, TEXT, body.as_bytes(), &[("Location", location)], http::After::Close);
 }
 
 fn route(req: &http::Request, app: &App) -> Reply {

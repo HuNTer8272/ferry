@@ -43,7 +43,9 @@ def call(method, path, params, body=None, headers=None, tls=True):
     c = connect(tls)
     c.request(method, path + "?" + urllib.parse.urlencode(params), body=body, headers=headers or {})
     r = c.getresponse()
-    return r.status, r.read()
+    body = r.read()
+    c.close()  # ferry keeps connections open; don't leave idle ones behind
+    return r.status, body
 
 
 def put_chunk(key, meta, data, i):
@@ -257,6 +259,37 @@ def main():
         check(modes == [0o600, 0o600], f"key files are readable only by their owner: {list(map(oct, modes))}")
     s, _ = download(".ferry/tls-key.der")[:2]
     check(s == 404, "the certificate's private key can't be downloaded")
+
+    # Keep-alive: one connection carries many requests (status, a chunk, a
+    # download...), so the phone doesn't pay for a TLS handshake each time.
+    small = os.urandom(1000)
+    m2 = {"path": "keepalive.bin", "size": len(small), "mtime": 1700000000000}
+    steps = [
+        ("GET", "/api/status", {**m2, "k": key}, None, {}),
+        ("PUT", "/api/chunk", {**m2, "k": key, "chunk": 0}, small, {"X-Crc32": format(zlib.crc32(small), "x")}),
+        ("GET", "/api/download", {"k": key, "path": "restore/data.bin"}, None, {}),
+        ("GET", "/api/status", {**m2, "k": key}, None, {}),
+    ]
+    c = connect()
+    answers, socks = [], set()
+    for method, path, params, body, hdrs in steps:
+        c.request(method, path + "?" + urllib.parse.urlencode(params), body=body, headers=hdrs)
+        r = c.getresponse()
+        answers.append((r.status, r.getheader("Connection"), r.read()))
+        socks.add(id(c.sock))  # http.client opens a new socket if ferry closed the old one
+    c.close()
+    check(len(socks) == 1 and all(a[:2] == (200, "keep-alive") for a in answers)
+          and answers[2][2] == blob and json.loads(answers[3][2])["complete"],
+          f"keep-alive: {len(steps)} requests over one connection {[a[:2] for a in answers]}")
+    c = connect()
+    c.request("GET", "/api/status?" + urllib.parse.urlencode({**m2, "k": "wrong"}))
+    r = c.getresponse()
+    r.read()
+    c.close()
+    check(r.status == 403 and r.getheader("Connection") == "close",
+          "without the key the connection isn't kept open")
+    out = subprocess.run([BIN, "--version"], capture_output=True, text=True).stdout.strip()
+    check(out.startswith("ferry 0."), f"--version: {out}")
 
     # `ferry new-key` while ferry is running: the old link stops working and
     # the new one works, without a restart.
