@@ -1,4 +1,9 @@
-# ferry
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img alt="ferry" src="assets/logo-light.svg" width="320">
+  </picture>
+</p>
 
 Resumable bulk file transfer from your **phone to your PC** over Wi-Fi, written in Rust.
 
