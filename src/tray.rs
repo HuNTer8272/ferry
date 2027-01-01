@@ -420,8 +420,8 @@ mod win {
         ok
     }
 
-    /// Draw the 32x32 icon in code (no image files to ship): a green rounded
-    /// square with a white arrow down onto a line, "receive".
+    /// Draw the 32x32 icon in code (no image files to ship): ferry's logo,
+    /// an arch of five chunks over a wave (`assets/icon.svg`).
     unsafe fn make_icon(instance: Handle) -> Handle {
         let pixels = super::icon_pixels();
         // The AND mask is the old way of saying "transparent here". All zero
@@ -435,42 +435,81 @@ mod win {
 /// Kept outside the Windows-only code so it's unit tested everywhere.
 /// (`cfg_attr`: only on other systems, where nothing but the test uses it,
 /// tell the compiler that's fine.)
+///
+/// It's the logo from `assets/icon.svg`, drawn from the same numbers: the
+/// logo is designed on a 128-unit grid, and each pixel here asks "what does
+/// the logo look like at this spot?"
 #[cfg_attr(not(windows), allow(dead_code))]
 fn icon_pixels() -> Vec<u8> {
-    const ACCENT: [u8; 3] = [0x97, 0xDC, 0x3D]; // #3ddc97 (the page's accent), as B, G, R
-    let inside_square = |x: f32, y: f32| {
-        // Rounded square from 1 to 31 with corner radius 7.
-        let (cx, cy) = (x.clamp(8.0, 24.0), y.clamp(8.0, 24.0));
-        (1.0..31.0).contains(&x) && (1.0..31.0).contains(&y) && (x - cx).powi(2) + (y - cy).powi(2) <= 49.0
+    use std::f32::consts::PI;
+    // The five stones, left to right, and the wave, as [blue, green, red].
+    const STONES: [[u8; 3]; 5] =
+        [[0x5e, 0xc1, 0xff], [0x3d, 0xa5, 0xff], [0x1f, 0x8a, 0xff], [0x1a, 0x6a, 0xff], [0x0c, 0x43, 0xe8]];
+    const WAVE: [u8; 3] = [0x8f, 0xc9, 0xff];
+    // The arch, in logo units: centre, radii (including the rounded edge),
+    // and half the width of the gaps between stones.
+    const CX: f32 = 64.0;
+    const CY: f32 = 76.0;
+    const R_IN: f32 = 24.0;
+    const R_OUT: f32 = 51.0;
+    const HALF_GAP: f32 = 3.5;
+
+    // What colour is the logo at (x, y) in logo units? `None` = see-through.
+    let logo = |x: f32, y: f32| -> Option<[u8; 3]> {
+        let (dx, dy) = (x - CX, CY - y); // dy points up
+        let r = (dx * dx + dy * dy).sqrt();
+        if (R_IN..=R_OUT).contains(&r) && dy >= -3.0 {
+            // Angle from the right-hand ground (0) over the top to the left (PI).
+            let angle = dy.max(0.0).atan2(dx);
+            let stone = ((PI - angle) / (PI / 5.0)).floor().clamp(0.0, 4.0) as usize;
+            // A gap is a straight band of equal width along each stone edge.
+            let in_gap = (1..5).any(|k| {
+                let edge = PI - k as f32 * PI / 5.0;
+                (dx * edge.sin() - dy * edge.cos()).abs() < HALF_GAP
+            });
+            if !in_gap {
+                return Some(STONES[stone]);
+            }
+        }
+        // The wave: a sine line 7 units thick from x = 17 to 112.
+        let t = (x - 17.0) * PI / 19.0;
+        let wave_y = 100.0 - 3.5 * t.sin();
+        let slope = 3.5 * PI / 19.0 * t.cos();
+        let thick = 3.5 * (1.0 + slope * slope).sqrt(); // keep it equally thick on the slopes
+        let near_end = |ex: f32| (x - ex).powi(2) + (y - 100.0).powi(2) <= 3.5 * 3.5; // round ends
+        if ((17.0..=112.0).contains(&x) && (y - wave_y).abs() <= thick) || near_end(17.0) || near_end(112.0) {
+            return Some(WAVE);
+        }
+        None
     };
-    let in_arrow = |x: f32, y: f32| {
-        let shaft = (13.5..18.5).contains(&x) && (6.0..15.0).contains(&y);
-        let head = (13.0..22.0).contains(&y) && (x - 16.0).abs() <= (22.0 - y) * 0.85;
-        let base = (8.0..24.0).contains(&x) && (24.0..26.5).contains(&y);
-        shaft || head || base
-    };
+
+    // Pixel -> logo units: 0.28 pixels per unit, logo centred in the icon.
+    const SCALE: f32 = 0.28;
     let mut out = Vec::with_capacity(32 * 32 * 4);
     for py in 0..32 {
         for px in 0..32 {
             // 4x4 samples per pixel: smooth (anti-aliased) edges.
-            let (mut square, mut arrow) = (0u32, 0u32);
+            let (mut hits, mut sum) = (0u32, [0u32; 3]);
             for sy in 0..4 {
                 for sx in 0..4 {
-                    let (x, y) = (px as f32 + (sx as f32 + 0.5) / 4.0, py as f32 + (sy as f32 + 0.5) / 4.0);
-                    if inside_square(x, y) {
-                        square += 1;
-                        arrow += u32::from(in_arrow(x, y));
+                    let x = (px as f32 + (sx as f32 + 0.5) / 4.0 - 16.0) / SCALE + 64.0;
+                    let y = (py as f32 + (sy as f32 + 0.5) / 4.0 - 16.0) / SCALE + 64.5;
+                    if let Some(colour) = logo(x, y) {
+                        hits += 1;
+                        for c in 0..3 {
+                            sum[c] += colour[c] as u32;
+                        }
                     }
                 }
             }
-            // Even fully transparent pixels get the green colour: when Windows
-            // scales the icon it blends neighbours, and black there would
-            // leave a dark rim around the edges.
-            let mix = |c: u8| match square {
-                0 => c,
-                _ => ((c as u32 * (square - arrow) + 255 * arrow) / square) as u8,
+            // Even fully transparent pixels get a colour (orange): when
+            // Windows scales the icon it blends neighbours, and black there
+            // would leave a dark rim around the edges.
+            let colour = match hits {
+                0 => STONES[2],
+                n => [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8],
             };
-            out.extend_from_slice(&[mix(ACCENT[0]), mix(ACCENT[1]), mix(ACCENT[2]), (square * 255 / 16) as u8]);
+            out.extend_from_slice(&[colour[0], colour[1], colour[2], (hits * 255 / 16) as u8]);
         }
     }
     out
@@ -479,14 +518,16 @@ fn icon_pixels() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn icon_has_a_white_arrow_on_green_with_clear_corners() {
+    fn icon_is_the_arch_over_the_wave() {
         let px = super::icon_pixels();
         let at = |x: usize, y: usize| &px[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
         assert_eq!(px.len(), 32 * 32 * 4);
-        assert_eq!(at(0, 0)[3], 0, "corner is transparent");
-        assert_eq!(at(4, 16), [0x97, 0xDC, 0x3D, 255], "green background");
-        assert_eq!(at(16, 10), [255, 255, 255, 255], "white arrow shaft");
-        assert_eq!(at(16, 25), [255, 255, 255, 255], "white base line");
+        assert_eq!(at(0, 0)[3], 0, "corner is see-through");
+        assert_eq!(at(16, 17)[3], 0, "under the arch is see-through");
+        assert_eq!(at(16, 8), [0x1f, 0x8a, 0xff, 255], "middle stone is orange #ff8a1f");
+        assert_eq!(at(4, 13), [0x5e, 0xc1, 0xff, 255], "left stone is amber #ffc15e");
+        assert_eq!(at(27, 13), [0x0c, 0x43, 0xe8, 255], "right stone is red-orange #e8430c");
+        assert!(at(13, 9)[3] < 255 && at(19, 9)[3] < 255, "gaps between the stones");
         if let Ok(path) = std::env::var("FERRY_DUMP_ICON") {
             std::fs::write(path, &px).unwrap(); // for looking at it
         }
